@@ -6,7 +6,7 @@
 //!
 //! This module coordinates those concurrent processes via a per-action Windows Named Mutex
 //! (`Local\HyperZip_ShellBatch_<action>`) and a temporary queue file:
-//! - The **first** process becomes the **Leader**, opens a short sliding debounce window (400 ms),
+//! - The **first** process becomes the **Leader**, opens a short sliding debounce window (650 ms),
 //!   collects all paths submitted by concurrent siblings, removes the queue file, and returns
 //!   `Some(all_paths)` to compress everything together into a single archive.
 //! - Every **sibling** process arriving during the window appends its path(s) to the queue and
@@ -54,7 +54,13 @@ fn coalesce_with_timing(
 ) -> Option<Vec<PathBuf>> {
     let safe_key: String = action_key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
 
     let batch_dir = std::env::temp_dir().join("HyperZipShellBatch");
@@ -104,7 +110,11 @@ fn coalesce_with_timing(
         all
     };
 
-    let merged = dedup_paths(if collected.is_empty() { paths } else { collected });
+    let merged = dedup_paths(if collected.is_empty() {
+        paths
+    } else {
+        collected
+    });
     Some(merged)
 }
 

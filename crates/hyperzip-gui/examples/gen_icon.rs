@@ -1,4 +1,4 @@
-//! Generates crisp 4x-supersampled Fluent-style HyperZip V2.0 application icons:
+//! Generates crisp 4x-supersampled Fluent-style HyperZip application icons:
 //! - `assets/hyperzip.png` (512x512 RGBA)
 //! - `assets/hyperzip.ico` (multi-resolution Windows ICO: 16, 24, 32, 48, 64, 128, 256 px)
 
@@ -27,8 +27,8 @@ fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
     for i in 0..n {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersect = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-6) + xi);
+        let intersect =
+            ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-6) + xi);
         if intersect {
             inside = !inside;
         }
@@ -239,7 +239,7 @@ fn write_multi_res_ico(master: &RgbaImage, ico_path: &Path) -> std::io::Result<(
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgba8(resized)
             .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         frames.push((sz, png_bytes));
     }
 
