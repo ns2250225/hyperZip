@@ -18,3 +18,6 @@ path = "fuzz_targets/fuzz_parsers.rs"
 test = false
 doc = false
 bench = false
+
+[patch.crates-io]
+sevenz-rust2 = { path = "../vendor/sevenz-rust2" }
