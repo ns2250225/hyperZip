@@ -12,7 +12,9 @@ mod adv_search;
 mod batch_convert;
 mod browser_actions;
 pub mod dialogs;
+mod editor;
 pub mod fonts;
+mod grid;
 pub mod i18n;
 mod main_window;
 mod panels;
@@ -29,6 +31,8 @@ use i18n::{tr, Msg};
 
 #[derive(Clone, Copy)]
 enum AdvTopAction {
+    NewWindow,
+    OpenInNewWindow,
     Diff,
     AddFiles,
     AddFolder,
@@ -37,6 +41,7 @@ enum AdvTopAction {
     Repack,
     BatchConvert,
     Recovery,
+    Mount,
 }
 
 /// 面包屑中的一个路径段：可点击的文本标签，悬停时显示手型光标与下划线高亮。

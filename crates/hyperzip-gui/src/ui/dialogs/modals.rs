@@ -6,15 +6,24 @@ impl HyperZipApp {
             || self.pending_risk_entry.is_some()
             || self.pending_readonly_drop.is_some()
             || self.show_preview
+            || self.editor.is_some()
             || self.adv_search_open
             || self.repack_modal_open
+            || self.mount_modal.is_some()
             || self.confirm_modal.is_some()
             || self.feedback_modal.is_some()
             || self.prompt_modal.is_some();
         let mut scrim_clicked = false;
         // Esc 关闭当前弹窗，语义与点击遮罩 / 取消按钮一致（预览窗口自行处理 Esc）。
         if modal_active && !self.show_preview && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.close_active_modals();
+            if self.editor.is_some()
+                && self.dialog == ActiveDialog::None
+                && self.confirm_modal.is_none()
+            {
+                self.request_close_editor();
+            } else {
+                self.close_active_modals();
+            }
             return;
         }
         if modal_active {
@@ -57,10 +66,12 @@ impl HyperZipApp {
         self.render_risk_confirm_dialog(ctx);
         self.render_readonly_drop_dialog(ctx);
         self.render_preview_modal(ctx);
+        self.render_editor_modal(ctx);
         self.render_scale_confirm_dialog(ctx);
         self.render_confirm_modal(ctx);
         self.render_feedback_modal(ctx);
         self.render_prompt_modal(ctx);
+        self.render_mount_dialog(ctx);
     }
 
     /// 点击弹窗外部（遮罩层）时关闭所有处于打开状态的弹窗，
@@ -76,6 +87,10 @@ impl HyperZipApp {
             self.prompt_modal = None;
             return;
         }
+        if self.editor.is_some() {
+            self.request_close_editor();
+            return;
+        }
         self.pending_risk_entry = None;
         self.pending_readonly_drop = None;
         self.pending_conflict = None;
@@ -83,6 +98,7 @@ impl HyperZipApp {
         self.close_preview();
         self.adv_search_open = false;
         self.repack_modal_open = false;
+        self.mount_modal = None;
         // 设置弹窗关闭前需检查右键菜单的未保存改动（与标准版一致）。
         if self.dialog == ActiveDialog::Settings {
             self.request_close_settings();
@@ -163,7 +179,7 @@ impl HyperZipApp {
                 }
             }
             ConfirmAction::ExtractAllAnyway => {
-                let Some(arc) = self.current_path.clone() else {
+                let Some(arc) = self.active_archive_path() else {
                     return;
                 };
                 let Some(dest) = rfd::FileDialog::new().pick_folder() else {
@@ -186,6 +202,9 @@ impl HyperZipApp {
                 self.config.shell_builtin_overrides = self.shell_overrides_snapshot.clone();
                 let _ = self.config.save();
                 self.dialog = ActiveDialog::None;
+            }
+            ConfirmAction::DiscardEditorChanges => {
+                self.close_editor_now();
             }
         }
     }

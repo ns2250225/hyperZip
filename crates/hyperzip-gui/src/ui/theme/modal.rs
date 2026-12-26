@@ -89,6 +89,7 @@ pub fn modal_shell(
 /// shared [`modal_shell`] chrome plus a title/close header with the shared
 /// 8px gap between header and content. Returns `true` when the header close
 /// button was clicked.
+#[allow(dead_code)]
 pub fn modal(
     ctx: &Context,
     id: &'static str,

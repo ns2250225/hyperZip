@@ -3,6 +3,7 @@ mod search_bar;
 mod search_popups;
 mod shortcuts;
 mod status_bar;
+mod tab_bar;
 mod toolbar;
 mod workspace;
 
@@ -15,6 +16,7 @@ impl HyperZipApp {
         let pal = theme::palette(&self.config, dark, self.translucent_active);
         self.handle_main_window_shortcuts(ctx);
         self.render_main_toolbar(ctx, &pal, lang);
+        self.render_tab_bar(ctx, &pal, lang);
         self.render_content_search_panel(ctx, &pal, lang);
         self.render_status_bar(ctx, &pal, lang);
         // ======================== RISK PANEL ========================

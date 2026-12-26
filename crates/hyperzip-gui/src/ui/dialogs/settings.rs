@@ -4,6 +4,7 @@ mod appearance;
 mod associations;
 mod general;
 mod security;
+mod update;
 
 const ACCENT_CHOICES: [(&str, &str); 9] = [
     ("Fluent 蓝", "#0f6cbd"),
@@ -208,6 +209,8 @@ impl HyperZipApp {
 
                     SettingsTab::About => {
                         const GITHUB_URL: &str = "https://github.com/ns2250225/hyperZip";
+                        self.render_settings_update(ui, ctx, lang, &pal);
+                        ui.add_space(10.0);
                         theme::settings_card(ui, &pal, |ui| {
                             ui.label(
                                 RichText::new("HyperZip")
@@ -321,6 +324,7 @@ impl HyperZipApp {
                                 )
                                 .clicked()
                                 {
+                                    self.reset_nested_navigation();
                                     self.current_path = None;
                                     self.archive_info = None;
                                     self.entries = Arc::new(Vec::new());

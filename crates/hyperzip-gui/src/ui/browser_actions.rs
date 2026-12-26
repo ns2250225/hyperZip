@@ -1,6 +1,30 @@
 use super::*;
 
 impl HyperZipApp {
+    /// Recipient-side high-risk confirmation for the currently open archive/SFX:
+    /// packages containing executables, scripts, shortcuts, double extensions or
+    /// RTLO names require an explicit Yes before extraction. Clean packages
+    /// (documents/images/media only) extract without any extra prompt.
+    pub(crate) fn confirm_high_risk_extract(&self) -> bool {
+        let Some(comp) = self.archive_composition.as_ref() else {
+            return true;
+        };
+        if !comp.has_high_risk() || self.config.security.silent_risk_confirm {
+            return true;
+        }
+        let lang = self.config.language;
+        let body = tr(lang, Msg::SfxRiskConfirmBody)
+            .replace("{detail}", &comp.summary_for_lang(lang.code()));
+        matches!(
+            rfd::MessageDialog::new()
+                .set_title(tr(lang, Msg::SfxRiskConfirmTitle))
+                .set_description(&body)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show(),
+            rfd::MessageDialogResult::Yes
+        )
+    }
+
     pub(super) fn extract_interactive(&mut self, smart_extract: bool) {
         let Some(dir) = rfd::FileDialog::new().pick_folder() else {
             return;
@@ -9,12 +33,12 @@ impl HyperZipApp {
         let mut target_dir = dir.clone();
         let mut proceed = true;
         if !smart_extract && !only_selected {
-            if let Some(ref arc) = self.current_path {
+            if let Some(arc) = self.active_archive_path() {
                 let summary = hyperzip_core::formats::summarize_archive_root(&self.entries);
                 let on_desktop = is_desktop_dir(&dir);
                 let lang = self.config.language;
                 if summary.top_level_count > 1 || on_desktop {
-                    let stem = hyperzip_core::formats::smart_archive_stem(arc);
+                    let stem = hyperzip_core::formats::smart_archive_stem(&arc);
                     let desktop_note = if on_desktop {
                         tr(lang, Msg::DesktopNoteInline)
                     } else {
@@ -72,7 +96,7 @@ impl HyperZipApp {
         if self.busy {
             return;
         }
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             return;
         };
         let selected = self.selected_entries_expanded();
@@ -88,14 +112,30 @@ impl HyperZipApp {
         self.run_extract_for(archive_path, dest, smart, selected);
     }
 
+    /// Add dropped/pasted filesystem paths into the current archive under the
+    /// folder currently being browsed (pack-in / 压入).
     pub(super) fn add_paths_to_current_archive(&mut self, paths: Vec<PathBuf>) {
+        let target_dir = self.current_dir.clone();
+        self.add_paths_to_current_archive_in_dir(paths, target_dir);
+    }
+
+    pub(super) fn add_paths_to_current_archive_in_dir(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_dir: String,
+    ) {
         if paths.is_empty() {
+            return;
+        }
+        if self.in_nested_archive() {
+            self.status_message = tr(self.config.language, Msg::DropTargetReadOnly).to_string();
+            self.status_is_error = true;
             return;
         }
         let Some(arc) = self.current_path.clone() else {
             return;
         };
-        self.modify_archive_async(arc, paths, Vec::new(), None);
+        self.modify_archive_in_dir_async(arc, target_dir, paths, Vec::new(), None);
     }
 
     pub(super) fn add_files_interactive(&mut self) {
@@ -107,6 +147,22 @@ impl HyperZipApp {
     pub(super) fn add_folder_interactive(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             self.add_paths_to_current_archive(vec![dir]);
+        }
+    }
+
+    /// Native multi-select archive picker used by the toolbar and Ctrl+O.
+    pub(super) fn pick_and_open_archives(&mut self) {
+        let lang = self.config.language;
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                tr(lang, Msg::CategoryArchivesImages),
+                hyperzip_core::types::ArchiveFormat::open_dialog_extensions(),
+            )
+            .pick_files()
+        {
+            for p in files {
+                self.open_archive(p);
+            }
         }
     }
 
@@ -170,6 +226,11 @@ impl HyperZipApp {
         if self.busy {
             return;
         }
+        if self.in_nested_archive() {
+            self.status_message = tr(self.config.language, Msg::DropTargetReadOnly).to_string();
+            self.status_is_error = true;
+            return;
+        }
         if self.current_path.is_none() {
             return;
         }
@@ -188,7 +249,11 @@ impl HyperZipApp {
     }
 
     pub(super) fn queue_extract_interactive(&mut self) {
-        let archive = if let Some(p) = self.current_path.clone() {
+        if !self.confirm_high_risk_extract() {
+            return;
+        }
+        let active_archive = self.active_archive_path();
+        let archive = if let Some(p) = active_archive.clone() {
             p
         } else {
             let Some(p) = rfd::FileDialog::new()
@@ -205,7 +270,7 @@ impl HyperZipApp {
         let Some(dest) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
-        let selected_entries: Vec<String> = if self.current_path.as_ref() == Some(&archive) {
+        let selected_entries: Vec<String> = if active_archive.as_ref() == Some(&archive) {
             self.selected_indices
                 .iter()
                 .filter_map(|&idx| self.entries.get(idx).map(|e| e.path.clone()))
@@ -214,6 +279,12 @@ impl HyperZipApp {
             Vec::new()
         };
         let smart = self.config.smart_extract_enabled;
+        // Nested levels live in a cached temp file owned by this navigation session;
+        // run the extraction right away instead of handing that temp path to the queue.
+        if self.in_nested_archive() {
+            self.run_extract_for(archive, dest, smart, selected_entries);
+            return;
+        }
         let mut opts =
             self.extract_options_for(smart, selected_entries, self.conflict_policy(), false);
         // Ask-before-overwrite must be resolved *before* the task enters the queue.
@@ -250,6 +321,7 @@ impl HyperZipApp {
             archive_path: archive,
             dest,
             opts,
+            delete_after_extract: self.config.delete_archive_after_extract,
         });
         self.queue_panel_open = true;
         self.status_message =

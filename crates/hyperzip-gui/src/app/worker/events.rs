@@ -15,6 +15,7 @@ impl HyperZipApp {
                         continue;
                     }
                     self.preview_loading = false;
+                    self.preview_loading_started = None;
                     self.preview_content = Some(match result {
                         Ok(bytes) => build_preview(ctx, &path, &bytes, size),
                         Err(e) => PreviewContent::Error(e),
@@ -23,17 +24,63 @@ impl HyperZipApp {
                     self.show_preview = true;
                     ctx.request_repaint();
                 }
+                WorkerMsg::ThumbLoaded {
+                    gen,
+                    tab_id,
+                    entry_idx,
+                    result,
+                } => {
+                    self.thumb_cache
+                        .apply_result(ctx, (tab_id, entry_idx), gen, result);
+                    ctx.request_repaint();
+                }
                 WorkerMsg::Progress(ev) => {
                     self.taskbar
                         .set_progress(ev.processed_bytes, ev.total_bytes.max(1));
                     self.progress = Some(ev);
                 }
                 WorkerMsg::ArchiveLoaded {
+                    tab_id,
                     info,
                     entries,
                     name_lower,
                     risk_report,
                 } => {
+                    let is_active = self.active_tab_id() == Some(tab_id);
+                    if !is_active {
+                        let composition =
+                            hyperzip_core::ArchiveComposition::from_entries(entries.as_slice());
+                        let enc = hyperzip_core::detect_archive_encryption(
+                            info.format,
+                            info.has_encrypted_entries,
+                            entries.as_slice(),
+                        );
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.loading = false;
+                            tab.archive_info = Some(info);
+                            tab.current_dir = tab
+                                .dir_restore
+                                .take()
+                                .map(|dir| resolve_restore_dir(&dir, &entries))
+                                .unwrap_or_default();
+                            tab.entries = entries;
+                            tab.entry_name_lower = name_lower;
+                            tab.filtered_indices.clear();
+                            tab.selected_indices.clear();
+                            tab.last_selected_row = None;
+                            let open_panel = risk_report.critical_count > 0;
+                            tab.risk_report = Some(risk_report);
+                            tab.archive_composition = Some(composition);
+                            tab.archive_encryption = enc;
+                            tab.risk_panel_open = open_panel;
+                        }
+                        continue;
+                    }
+                    if let Some(idx) = self.active_tab {
+                        if let Some(tab) = self.tabs.get_mut(idx) {
+                            tab.loading = false;
+                        }
+                    }
                     self.busy = false;
                     self.progress = None;
                     self.taskbar.set_state(TaskbarState::NoProgress);
@@ -72,7 +119,20 @@ impl HyperZipApp {
                     self.status_is_error = false;
                     self.archive_info = Some(info);
                     self.entries = entries;
+                    self.archive_encryption = {
+                        let inf = self.archive_info.as_ref();
+                        hyperzip_core::detect_archive_encryption(
+                            inf.map(|i| i.format)
+                                .unwrap_or(hyperzip_core::ArchiveFormat::Zip),
+                            inf.map(|i| i.has_encrypted_entries).unwrap_or(false),
+                            self.entries.as_slice(),
+                        )
+                    };
+                    self.archive_composition = Some(
+                        hyperzip_core::ArchiveComposition::from_entries(self.entries.as_slice()),
+                    );
                     self.entry_name_lower = name_lower;
+                    self.thumb_cache.clear();
                     self.filtered_indices.clear();
                     self.selected_indices.clear();
                     self.last_selected_row = None;
@@ -88,9 +148,132 @@ impl HyperZipApp {
                     self.risk_report = Some(risk_report);
                     self.risk_panel_open = open_panel;
                     self.rebuild_filter_and_sort();
+                    // Select the entry that was just edited/written back (in-archive editor save).
+                    if let Some(sel_path) = self.select_after_reload.take() {
+                        let norm = sel_path.replace('\\', "/");
+                        let norm = norm.trim_matches('/');
+                        if let Some(idx) = self
+                            .entries
+                            .iter()
+                            .position(|e| e.path.replace('\\', "/").trim_matches('/') == norm)
+                        {
+                            self.selected_indices.clear();
+                            self.selected_indices.insert(idx);
+                            self.last_selected_row = Some(idx);
+                        }
+                    }
                     if self.config.auto_health_check {
                         self.start_health_scan();
                     }
+                }
+                WorkerMsg::ArchiveLoadError { tab_id, error } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.loading = false;
+                    }
+                    if self.active_tab_id() == Some(tab_id) {
+                        self.busy = false;
+                        self.progress = None;
+                        self.taskbar.set_state(TaskbarState::NoProgress);
+                    }
+                    self.status_message = error.clone();
+                    self.status_is_error = true;
+                    // Re-use existing password / missing-volume error handling for the active tab.
+                    if self.active_tab_id() == Some(tab_id) {
+                        let _ = self.tx.send(WorkerMsg::Error(error));
+                    }
+                }
+                WorkerMsg::NestedLoaded {
+                    tab_id,
+                    seq,
+                    temp_path,
+                    info,
+                    entries,
+                    name_lower,
+                    risk_report,
+                } => {
+                    let matched = self
+                        .nested_pending
+                        .as_ref()
+                        .is_some_and(|p| p.seq == seq && p.tab_id == tab_id);
+                    if !matched || self.active_tab_id() != Some(tab_id) {
+                        // Stale result (tab switched / navigated away): drop cached temp.
+                        remove_nested_temp_file(&temp_path);
+                        if matched {
+                            self.nested_pending = None;
+                        }
+                        continue;
+                    }
+                    let Some(pending) = self.nested_pending.take() else {
+                        remove_nested_temp_file(&temp_path);
+                        continue;
+                    };
+                    let fmt_name = info.format.display_name();
+                    let detected_enc = info.detected_encoding.clone();
+                    self.nested_parents.push(pending.parent);
+                    self.nested_current = Some(pending.current);
+                    self.health_cancel.cancel();
+                    self.health_seq = self.health_seq.wrapping_add(1);
+                    self.health_scanning = false;
+                    self.health_stopped = false;
+                    self.health_progress = None;
+                    self.health_report = None;
+                    self.health_error = None;
+                    self.busy = false;
+                    self.progress = None;
+                    self.taskbar.set_state(TaskbarState::NoProgress);
+                    self.archive_info = Some(info);
+                    self.archive_composition = Some(
+                        hyperzip_core::ArchiveComposition::from_entries(entries.as_slice()),
+                    );
+                    self.entries = entries;
+                    self.entry_name_lower = name_lower;
+                    self.thumb_cache.clear();
+                    self.filtered_indices.clear();
+                    self.selected_indices.clear();
+                    self.last_selected_row = None;
+                    self.drag_select.active = false;
+                    self.close_preview();
+                    self.current_dir.clear();
+                    let count = self.entries.len();
+                    let open_panel = risk_report.critical_count > 0;
+                    self.risk_report = Some(risk_report);
+                    self.risk_panel_open = open_panel;
+                    self.status_message = crate::ui::i18n::tr(
+                        self.config.language,
+                        crate::ui::i18n::Msg::ArchiveOpened,
+                    )
+                    .replace("{format}", fmt_name)
+                    .replace("{count}", &count.to_string())
+                    .replace("{enc}", &detected_enc);
+                    self.status_is_error = false;
+                    self.rebuild_filter_and_sort();
+                    ctx.request_repaint();
+                }
+                WorkerMsg::NestedLoadFailed { tab_id, seq, error } => {
+                    let matched = self.nested_pending.as_ref().is_some_and(|p| p.seq == seq);
+                    if matched {
+                        if let Some(p) = self.nested_pending.take() {
+                            remove_nested_temp_file(&p.current.temp_path);
+                        }
+                    }
+                    if matched && self.active_tab_id() == Some(tab_id) {
+                        self.busy = false;
+                        self.progress = None;
+                        self.taskbar.set_state(TaskbarState::Error);
+                        let title = crate::ui::i18n::tr(
+                            self.config.language,
+                            crate::ui::i18n::Msg::NestedOpenFailedTitle,
+                        )
+                        .to_string();
+                        self.status_message = title.clone();
+                        self.status_is_error = true;
+                        self.feedback_modal = Some(FeedbackState {
+                            title,
+                            message: error,
+                            is_error: true,
+                        });
+                    }
+                    ctx.request_repaint();
                 }
                 WorkerMsg::FilterSortDone { seq, indices } => {
                     if seq == self.filter_seq {
@@ -106,7 +289,11 @@ impl HyperZipApp {
                     detected,
                 } => {
                     self.entries = entries;
+                    self.archive_composition = Some(
+                        hyperzip_core::ArchiveComposition::from_entries(self.entries.as_slice()),
+                    );
                     self.entry_name_lower = name_lower;
+                    self.thumb_cache.clear();
                     self.selected_indices.clear();
                     self.last_selected_row = None;
                     self.drag_select.active = false;
@@ -278,9 +465,6 @@ impl HyperZipApp {
                     }
                 }
                 WorkerMsg::RepairDone(rep) => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.rec_status =
                         crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::RepairDone)
                             .replace("{ms}", &rep.elapsed_ms.to_string())
@@ -294,9 +478,6 @@ impl HyperZipApp {
                     }
                 }
                 WorkerMsg::ModifyDone { archive, message } => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.status_message = message;
                     self.status_is_error = false;
                     self.selected_indices.clear();
@@ -305,9 +486,6 @@ impl HyperZipApp {
                     self.open_archive_restoring(archive, Some(return_dir));
                 }
                 WorkerMsg::ModifyFailed { archive, error } => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::Error);
                     self.status_message = crate::ui::i18n::tr(
                         self.config.language,
                         crate::ui::i18n::Msg::DeleteFailed,
@@ -318,11 +496,21 @@ impl HyperZipApp {
                     self.current_path = Some(archive);
                 }
                 WorkerMsg::HashDone(h) => {
+                    self.record_hash_history(
+                        h.path.clone(),
+                        HashAlgorithm::Blake3,
+                        h.blake3.clone(),
+                    );
+                    self.record_hash_history(
+                        h.path.clone(),
+                        HashAlgorithm::Sha256,
+                        h.sha256.clone(),
+                    );
+                    self.record_hash_history(h.path.clone(), HashAlgorithm::Sm3, h.sm3.clone());
+                    self.record_hash_history(h.path.clone(), HashAlgorithm::Crc32, h.crc32.clone());
                     self.hash_results.push(h);
                 }
                 WorkerMsg::HashBatchDone => {
-                    self.busy = false;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     let n = self.hash_results.len();
                     self.status_message = if n == 1 {
                         crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::HashDone)
@@ -369,6 +557,7 @@ impl HyperZipApp {
                 }
                 WorkerMsg::Par2CreateDone(rep) => {
                     self.busy = false;
+                    self.progress = None;
                     self.taskbar.set_state(TaskbarState::NoProgress);
                     self.rec_status = crate::ui::i18n::tr(
                         self.config.language,
@@ -384,7 +573,6 @@ impl HyperZipApp {
                     }
                 }
                 WorkerMsg::Par2VerifyDone(rep) => {
-                    self.busy = false;
                     self.rec_status = crate::ui::i18n::tr(
                         self.config.language,
                         crate::ui::i18n::Msg::Par2VerifyResult,
@@ -398,6 +586,7 @@ impl HyperZipApp {
                 }
                 WorkerMsg::Par2RepairDone(rep) => {
                     self.busy = false;
+                    self.progress = None;
                     self.taskbar.set_state(TaskbarState::NoProgress);
                     self.rec_status = if rep.already_complete {
                         crate::ui::i18n::tr(
@@ -426,6 +615,14 @@ impl HyperZipApp {
                         self.health_scanning = false;
                         self.health_progress = None;
                         self.health_error = None;
+                        if report.from_cache {
+                            self.status_message = crate::ui::i18n::tr(
+                                self.config.language,
+                                crate::ui::i18n::Msg::HealthCacheHit,
+                            )
+                            .to_string();
+                            self.status_is_error = false;
+                        }
                         self.health_report = Some(report);
                     }
                 }
@@ -457,9 +654,6 @@ impl HyperZipApp {
                     }
                 }
                 WorkerMsg::DiffDone(rep) => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.diff_status =
                         crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::DiffDone)
                             .replace("{added}", &rep.added_count.to_string())
@@ -474,9 +668,6 @@ impl HyperZipApp {
                     self.diff_report = Some(rep);
                 }
                 WorkerMsg::DiffFailed(err) => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.diff_status =
                         crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::DiffFailed)
                             .replace("{err}", &err);
@@ -484,9 +675,6 @@ impl HyperZipApp {
                     self.status_is_error = true;
                 }
                 WorkerMsg::PatchDone(rep) => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.diff_status =
                         crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::PatchDone)
                             .replace("{path}", &rep.output_path.display().to_string())
@@ -517,6 +705,194 @@ impl HyperZipApp {
                     )
                     .replace("{err}", &err);
                     self.status_is_error = true;
+                }
+                WorkerMsg::EditLoaded {
+                    seq,
+                    entry_idx,
+                    archive,
+                    path,
+                    result,
+                    truncated,
+                    prefer_external,
+                } => {
+                    self.handle_edit_loaded(
+                        ctx,
+                        seq,
+                        entry_idx,
+                        archive,
+                        path,
+                        result,
+                        truncated,
+                        prefer_external,
+                    );
+                    ctx.request_repaint();
+                }
+                WorkerMsg::EntrySaveDone {
+                    origin,
+                    archive,
+                    entry_path,
+                    session_id,
+                    bytes_written,
+                } => {
+                    self.handle_entry_save_done(
+                        origin,
+                        archive,
+                        entry_path,
+                        session_id,
+                        bytes_written,
+                    );
+                    ctx.request_repaint();
+                }
+                WorkerMsg::EntrySaveFailed {
+                    origin,
+                    archive,
+                    entry_path,
+                    session_id,
+                    error,
+                } => {
+                    self.handle_entry_save_failed(origin, archive, entry_path, session_id, error);
+                    ctx.request_repaint();
+                }
+                WorkerMsg::ExternalEditChanged { session_id, bytes } => {
+                    self.handle_external_edit_changed(session_id, bytes);
+                    ctx.request_repaint();
+                }
+                WorkerMsg::ExternalDocOpened {
+                    session_id,
+                    initial_hash,
+                    result,
+                } => {
+                    self.handle_external_doc_opened(session_id, initial_hash, result);
+                    ctx.request_repaint();
+                }
+                WorkerMsg::CrossCopyDone {
+                    archive,
+                    message,
+                    restore_dir,
+                } => {
+                    self.handle_cross_copy_done(ctx, archive, message, restore_dir);
+                    ctx.request_repaint();
+                }
+                WorkerMsg::CrossCopyFailed {
+                    archive,
+                    error,
+                    restore_dir,
+                } => {
+                    self.handle_cross_copy_failed(ctx, archive, error, restore_dir);
+                    ctx.request_repaint();
+                }
+                WorkerMsg::UpdateCheckDone(res) => {
+                    let lang = self.config.language;
+                    match res {
+                        Ok(info) => {
+                            if info.available {
+                                let ver = info.latest_version.clone();
+                                self.update_phase = UpdatePhase::Available(info.clone());
+                                self.status_message = crate::ui::i18n::tr(
+                                    lang,
+                                    crate::ui::i18n::Msg::UpdateStartupAvailable,
+                                )
+                                .replace("{version}", &ver);
+                                self.status_is_error = false;
+                                if self.update_auto_install_pending {
+                                    self.update_auto_install_pending = false;
+                                    if info.asset.is_some() {
+                                        self.spawn_update_download(ctx, info);
+                                    }
+                                }
+                            } else {
+                                self.update_auto_install_pending = false;
+                                self.update_phase = UpdatePhase::UpToDate {
+                                    latest: info.latest_version,
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            self.update_auto_install_pending = false;
+                            self.update_phase = UpdatePhase::Failed { message: e };
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerMsg::UpdateProgress { downloaded, total } => {
+                    if let UpdatePhase::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_phase
+                    {
+                        *d = downloaded;
+                        *t = total;
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerMsg::UpdateDownloaded(res) => {
+                    let lang = self.config.language;
+                    match res {
+                        Ok((info, file)) => {
+                            self.update_phase = UpdatePhase::Verifying {
+                                version: info.latest_version.clone(),
+                            };
+                            self.status_message =
+                                crate::ui::i18n::tr(lang, crate::ui::i18n::Msg::UpdateVerifying)
+                                    .replace("{version}", &info.latest_version);
+                            self.status_is_error = false;
+                            self.spawn_update_apply(ctx, info, file);
+                        }
+                        Err(e) => {
+                            self.update_phase = UpdatePhase::Failed { message: e };
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerMsg::UpdateApplied(res) => {
+                    let lang = self.config.language;
+                    let version = match &self.update_phase {
+                        UpdatePhase::Applying { version } => version.clone(),
+                        _ => String::new(),
+                    };
+                    match res {
+                        Ok(outcome) => {
+                            let restart_ready = outcome.replaced_exe.is_some();
+                            self.update_phase = UpdatePhase::Installed {
+                                version: version.clone(),
+                                message: outcome.message.clone(),
+                                restart_ready,
+                            };
+                            if restart_ready {
+                                self.status_message = crate::ui::i18n::tr(
+                                    lang,
+                                    crate::ui::i18n::Msg::UpdateAutoInstalled,
+                                )
+                                .replace("{version}", &version);
+                                self.status_is_error = false;
+                            } else {
+                                self.status_message = outcome.message.clone();
+                                self.status_is_error = false;
+                            }
+                            self.feedback_modal = Some(FeedbackState {
+                                title: crate::ui::i18n::tr(
+                                    lang,
+                                    crate::ui::i18n::Msg::UpdateInstalledTitle,
+                                )
+                                .to_string(),
+                                message: if restart_ready {
+                                    crate::ui::i18n::tr(
+                                        lang,
+                                        crate::ui::i18n::Msg::UpdateRestartMessage,
+                                    )
+                                    .replace("{version}", &version)
+                                } else {
+                                    outcome.message
+                                },
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            self.update_phase = UpdatePhase::Failed { message: e };
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 WorkerMsg::Error(err) => {
                     self.busy = false;
@@ -608,6 +984,9 @@ impl HyperZipApp {
                     self.content_search_hits.push(hit);
                 }
                 WorkerMsg::ContentSearchDone => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.taskbar.set_state(TaskbarState::NoProgress);
                     self.content_search_active = false;
                     self.content_search_done = true;
                     self.status_message = crate::ui::i18n::tr(
@@ -620,9 +999,13 @@ impl HyperZipApp {
                 }
             }
         }
+        // Kick off the next queued in-archive write-back once the app is idle
+        // (e.g. after the archive reload triggered by the previous write finished).
+        self.pump_write_back_queue();
     }
 
     pub(crate) fn handle_dropped_files(&mut self, ctx: &Context) {
+        use crate::ui::i18n::{tr, Msg};
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -633,9 +1016,71 @@ impl HyperZipApp {
         if dropped.is_empty() {
             return;
         }
-        // Case 1: user dropped a single archive file -> just open it
-        if dropped.len() == 1 && hyperzip_core::ArchiveFormat::detect(&dropped[0]).is_some() {
-            self.open_archive(dropped[0].clone());
+        let lang = self.config.language;
+        // Dropping while the Compress dialog is open appends to its source list.
+        if self.dialog == ActiveDialog::Compress {
+            let added = self.append_compress_inputs(dropped);
+            self.status_message =
+                tr(lang, Msg::ClipboardPastedCount).replace("{count}", &added.to_string());
+            self.status_is_error = false;
+            return;
+        }
+        if self.dialog != ActiveDialog::None {
+            return;
+        }
+        // Dropping onto the archive workspace body packs the files into the open archive
+        // (into the folder currently being browsed) when that archive is writable.
+        let dropped_in_workspace = {
+            let ptr = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos()));
+            match (ptr, self.main_workspace_rect) {
+                (Some(p), Some(rect)) => rect.contains(p),
+                _ => false,
+            }
+        };
+        if dropped_in_workspace && self.current_path.is_some() {
+            if self.in_nested_archive() {
+                self.status_message = tr(lang, Msg::DropTargetReadOnly).to_string();
+                self.status_is_error = true;
+                return;
+            }
+            if let Some(info) = self.archive_info.as_ref() {
+                if info.format.is_readonly_container() {
+                    self.pending_readonly_drop = Some(dropped);
+                    return;
+                }
+                if format_supports_entry_edit(info.format) {
+                    if self.busy {
+                        self.status_message = tr(lang, Msg::DropTargetBusy).to_string();
+                        self.status_is_error = true;
+                        return;
+                    }
+                    let count = dropped.len();
+                    let target_dir = self.current_dir.clone();
+                    if let Some(arc) = self.current_path.clone() {
+                        if self.modify_archive_in_dir_async(
+                            arc,
+                            target_dir,
+                            dropped,
+                            Vec::new(),
+                            None,
+                        ) {
+                            self.status_message = tr(lang, Msg::DropAddingToArchive)
+                                .replace("{count}", &count.to_string());
+                            self.status_is_error = false;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Case 1: all dropped items are archive files -> open each as a tab in this window
+        if dropped
+            .iter()
+            .all(|p| p.is_file() && hyperzip_core::ArchiveFormat::detect(p).is_some())
+        {
+            for path in dropped {
+                self.open_archive(path);
+            }
             return;
         }
         // Case 2: user dropped files onto an already-opened read-only container (e.g. .rar).

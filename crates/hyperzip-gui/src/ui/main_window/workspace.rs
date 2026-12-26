@@ -8,7 +8,8 @@ impl HyperZipApp {
         lang: Language,
     ) {
         // ======================== MAIN WORKSPACE ========================
-        egui::CentralPanel::default()
+        let nested_browsing = self.in_nested_archive();
+        let panel_resp = egui::CentralPanel::default()
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
                     .fill(pal.bg)
@@ -29,7 +30,7 @@ impl HyperZipApp {
                     ui.add_space(6.0);
                 }
 
-                if self.entries.is_empty() {
+                if self.entries.is_empty() && !nested_browsing {
                     if self.busy {
                         let avail = ui.available_size();
                         ui.allocate_ui_with_layout(
@@ -78,7 +79,14 @@ impl HyperZipApp {
                                 .color(pal.text_muted),
                             );
                             if info.has_encrypted_entries {
-                                ui.colored_label(pal.accent, tr(lang, Msg::AesEncrypted));
+                                if self.archive_encryption.is_weak() {
+                                    ui.colored_label(
+                                        pal.warn,
+                                        tr(lang, Msg::EncryptZipCryptoTitle),
+                                    );
+                                } else {
+                                    ui.colored_label(pal.accent, tr(lang, Msg::AesEncrypted));
+                                }
                             }
                             if info.is_split {
                                 ui.colored_label(
@@ -98,8 +106,9 @@ impl HyperZipApp {
                             }
                             // ZIP 注释走 O(1) EOCD 原地更新；7z/TAR 不支持通用注释编辑。
                             let cur_comment = info.comment.clone().unwrap_or_default();
-                            let comment_editable =
-                                info.format == hyperzip_core::ArchiveFormat::Zip && !self.busy;
+                            let comment_editable = info.format == hyperzip_core::ArchiveFormat::Zip
+                                && !self.busy
+                                && !nested_browsing;
                             if comment_editable
                                 && theme::opts_button(
                                     ui,
@@ -126,9 +135,65 @@ impl HyperZipApp {
                         theme::settings_divider(ui, pal);
                     }
 
+                    // Weak encryption warning (traditional ZipCrypto is fast to crack)
+                    if self.archive_encryption.is_weak() {
+                        egui::Frame::NONE
+                            .fill(theme::with_alpha(pal.danger, 0.10))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                theme::with_alpha(pal.danger, 0.40),
+                            ))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .corner_radius(egui::CornerRadius::same(pal.radius))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, Msg::EncryptZipCryptoTitle))
+                                            .strong()
+                                            .color(pal.danger),
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(lang, Msg::EncryptZipCryptoWarn))
+                                            .color(pal.text),
+                                    );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, Msg::EncryptAes256Default))
+                                            .color(pal.text_muted),
+                                    );
+                                    if theme::btn(
+                                        ui,
+                                        pal,
+                                        theme::Btn::new(tr(lang, Msg::BtnRepackTo7z)).small(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.run_repack_to(
+                                            hyperzip_core::ArchiveFormat::SevenZ,
+                                            Vec::new(),
+                                        );
+                                    }
+                                    if theme::btn(
+                                        ui,
+                                        pal,
+                                        theme::Btn::new(tr(lang, Msg::BtnRepackToZip)).small(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.run_repack_to(
+                                            hyperzip_core::ArchiveFormat::Zip,
+                                            Vec::new(),
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+
                     // Read-only archive banner (e.g. .rar / .cab / .iso)
                     if let Some(ref info) = self.archive_info {
-                        if info.format.is_readonly_container() {
+                        if info.format.is_readonly_container() && !nested_browsing {
                             egui::Frame::NONE
                                 .fill(theme::with_alpha(pal.warn, 0.10))
                                 .stroke(egui::Stroke::new(
@@ -196,7 +261,11 @@ impl HyperZipApp {
                     } else {
                         None
                     };
-                    self.render_virtual_entry_table(ctx, ui);
+                    if self.view_mode == ViewMode::Grid {
+                        self.render_virtual_entry_grid(ctx, ui);
+                    } else {
+                        self.render_virtual_entry_table(ctx, ui);
+                    }
                     if let Some(rect) = progress_rect {
                         let painter = ui.painter();
                         painter.rect_filled(rect, 1.0, pal.border);
@@ -213,5 +282,6 @@ impl HyperZipApp {
                     }
                 });
             });
+        self.main_workspace_rect = Some(panel_resp.response.rect);
     }
 }

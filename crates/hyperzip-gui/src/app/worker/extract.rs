@@ -19,7 +19,7 @@ impl HyperZipApp {
     }
 
     pub(crate) fn run_extract(&mut self, dest: PathBuf, smart: bool, only_selected: bool) {
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             return;
         };
 
@@ -42,6 +42,10 @@ impl HyperZipApp {
         smart: bool,
         selected_entries: Vec<String>,
     ) {
+        // 收件人侧高危二次确认：含可执行文件/脚本/伪装扩展名的包需明确同意才解压。
+        if !self.confirm_high_risk_extract() {
+            return;
+        }
         if matches!(
             self.config.extract_conflict_policy,
             hyperzip_core::config::ExtractConflictPolicy::Ask
@@ -176,6 +180,10 @@ impl HyperZipApp {
             selected_entries,
             threads: None,
             core_mode: self.config.default_core_mode,
+            msi_features: None,
+            msi_patch: None,
+            msi_transforms: Vec::new(),
+            msi_base: None,
         };
         if bypass_security {
             opts.security.max_compression_ratio = f64::INFINITY;
@@ -232,8 +240,8 @@ impl HyperZipApp {
                 Ok(rep) => {
                     let out_dir = rep.output_dir.clone();
                     let deleted_note = if delete_source && rep.skipped_corrupt.is_empty() {
-                        match std::fs::remove_file(&archive_path) {
-                            Ok(()) => tr(lang, Msg::ExtractOriginalDeleted),
+                        match hyperzip_core::split::delete_archive_and_volumes(&archive_path) {
+                            Ok(_) => tr(lang, Msg::ExtractOriginalDeleted),
                             Err(_) => tr(lang, Msg::ExtractOriginalDeleteFailed),
                         }
                     } else {
@@ -274,26 +282,32 @@ impl HyperZipApp {
         add_inputs: Vec<PathBuf>,
         delete_paths: Vec<String>,
         new_comment: Option<Option<String>>,
-    ) {
-        if self.busy {
-            return;
-        }
+    ) -> bool {
+        self.modify_archive_in_dir_async(
+            archive,
+            String::new(),
+            add_inputs,
+            delete_paths,
+            new_comment,
+        )
+    }
+
+    /// Like [`Self::modify_archive_async`], but packs added files/folders under
+    /// `target_dir` inside the archive (empty = archive root).
+    pub(crate) fn modify_archive_in_dir_async(
+        &mut self,
+        archive: PathBuf,
+        target_dir: String,
+        add_inputs: Vec<PathBuf>,
+        delete_paths: Vec<String>,
+        new_comment: Option<Option<String>>,
+    ) -> bool {
         use crate::ui::i18n::{tr, Msg};
         let lang = self.config.language;
-        self.busy = true;
-        self.progress = None;
-        self.status_is_error = false;
-        self.busy_label =
-            tr(lang, Msg::BusyModify).replace("{name}", &archive.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
-        let tx_prog = self.tx.clone();
-        let cb: ProgressCallback = Arc::new(move |ev: ProgressEvent| {
-            let _ = tx_prog.send(WorkerMsg::Progress(ev));
-        });
-
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
+        let name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| archive.display().to_string());
         let pwd = if self.session_password.is_empty() {
             None
         } else {
@@ -301,49 +315,22 @@ impl HyperZipApp {
         };
         let auto_try = self.vault_auto_try();
         let core_mode = self.config.default_core_mode;
-        let comment_text = new_comment.map(|c| c.unwrap_or_default());
-        std::thread::spawn(move || {
-            let opts = CompressOptions {
-                core_mode,
-                ..Default::default()
-            };
-            let comment_ref =
-                comment_text
-                    .as_ref()
-                    .map(|c| if c.is_empty() { None } else { Some(c.as_str()) });
-            match HyperEngine::modify(
-                &archive,
-                &add_inputs,
-                &delete_paths,
-                comment_ref,
-                &opts,
-                pwd.as_deref(),
-                auto_try,
-                &cancel,
-                Some(&cb),
-            ) {
-                Ok(()) => {
-                    let msg = if add_inputs.is_empty() && delete_paths.is_empty() {
-                        tr(lang, Msg::CommentUpdated).to_string()
-                    } else if delete_paths.is_empty() {
-                        tr(lang, Msg::ModifyAdded).replace("{count}", &add_inputs.len().to_string())
-                    } else {
-                        tr(lang, Msg::ModifyDeleted)
-                            .replace("{count}", &delete_paths.len().to_string())
-                    };
-                    let _ = tx.send(WorkerMsg::ModifyDone {
-                        archive,
-                        message: msg,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::ModifyFailed {
-                        archive,
-                        error: e.to_string(),
-                    });
-                }
-            }
-        });
+        if self.enqueue(QueueOp::ModifyArchive {
+            archive,
+            target_dir,
+            add_inputs,
+            delete_paths,
+            new_comment,
+            password: pwd,
+            use_vault: auto_try,
+            core_mode,
+        }) {
+            self.status_message = tr(lang, Msg::QueuePar2Enqueued).replace("{name}", &name);
+            self.status_is_error = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Rename/move multiple entries inside the open archive in one pass on a worker thread.
@@ -358,6 +345,15 @@ impl HyperZipApp {
             return;
         };
         if self.busy {
+            return;
+        }
+        if self.in_nested_archive() {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::DropTargetReadOnly,
+            )
+            .to_string();
+            self.status_is_error = true;
             return;
         }
         use crate::ui::i18n::{tr, Msg};

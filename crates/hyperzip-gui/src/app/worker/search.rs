@@ -10,62 +10,49 @@ impl HyperZipApp {
         self.qh_running = true;
         self.qh_result = None;
         self.qh_error = None;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         let algo = self.qh_algo;
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
-        std::thread::spawn(move || {
-            match hyperzip_core::hash::compute_file_hashes(&path, Some(&cancel)) {
-                Ok(h) => {
-                    let digest = match algo {
-                        hyperzip_core::hash::HashAlgorithm::Blake3 => h.blake3,
-                        hyperzip_core::hash::HashAlgorithm::Sha256 => h.sha256,
-                        hyperzip_core::hash::HashAlgorithm::Crc32 => h.crc32,
-                        hyperzip_core::hash::HashAlgorithm::Sm3 => h.sm3,
-                    };
-                    let _ = tx.send(WorkerMsg::QuickHashDone(digest));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::QuickHashFailed(e.to_string()));
-                }
-            }
-        });
+        if self.enqueue(QueueOp::QuickHash { path, algo }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
     }
 
     pub(crate) fn run_hash_files(&mut self, targets: Vec<PathBuf>) {
         if targets.is_empty() {
             return;
         }
-        self.busy = true;
         self.hash_results.clear();
-        self.busy_label = if targets.len() == 1 {
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyHashing)
-                .replace("{target}", &targets[0].display().to_string())
+        let name = if targets.len() == 1 {
+            targets[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| targets[0].display().to_string())
         } else {
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyHashingCount)
+            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::QueueHashFiles)
                 .replace("{count}", &targets.len().to_string())
         };
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
-        std::thread::spawn(move || {
-            for target in targets {
-                match hash::compute_file_hashes(&target, Some(&cancel)) {
-                    Ok(h) => {
-                        let _ = tx.send(WorkerMsg::HashDone(h));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WorkerMsg::Error(e.to_string()));
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(WorkerMsg::HashBatchDone);
-        });
+        if self.enqueue(QueueOp::HashFiles { targets }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
     }
 
     /// Start a streaming in-archive content search. Walks the currently loaded entries, reads each
     /// candidate text entry in a bounded chunk (no full extraction), and streams matches back.
     pub(crate) fn run_content_search(&mut self, query: String) {
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             self.status_message = crate::ui::i18n::tr(
                 self.config.language,
                 crate::ui::i18n::Msg::NeedArchiveForSearch,

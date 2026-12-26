@@ -116,6 +116,7 @@ impl HyperZipApp {
                         archive_path: pending.archive_path,
                         dest: pending.dest,
                         opts,
+                        delete_after_extract: self.config.delete_archive_after_extract,
                     });
                     self.queue_panel_open = true;
                     self.status_message =

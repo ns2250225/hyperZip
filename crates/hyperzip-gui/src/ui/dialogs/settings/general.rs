@@ -60,6 +60,55 @@ impl HyperZipApp {
                 let _ = self.config.save();
                 ctx.request_repaint();
             }
+            let edit_mode_opts = [
+                (
+                    hyperzip_core::config::EditOpenMode::Builtin,
+                    tr(lang, Msg::EditOpenBuiltin),
+                ),
+                (
+                    hyperzip_core::config::EditOpenMode::External,
+                    tr(lang, Msg::EditOpenExternal),
+                ),
+            ];
+            let mut new_edit_mode: Option<hyperzip_core::config::EditOpenMode> = None;
+            theme::settings_row(
+                ui,
+                pal,
+                theme::Icon::File,
+                tr(lang, Msg::LabelEditOpenMode),
+                None,
+                |ui| {
+                    new_edit_mode = theme::check_dropdown(
+                        ui,
+                        pal,
+                        "settings_edit_open_mode",
+                        168.0,
+                        self.config.edit_open_mode,
+                        &edit_mode_opts,
+                    );
+                },
+            );
+            if let Some(mode) = new_edit_mode {
+                self.config.edit_open_mode = mode;
+                let _ = self.config.save();
+            }
+            theme::settings_row(
+                ui,
+                pal,
+                theme::Icon::Sliders,
+                tr(lang, Msg::LabelExternalEditorCommand),
+                Some(tr(lang, Msg::ExternalEditorCommandHint)),
+                |ui| {
+                    let resp = ui.add(
+                        theme::text_input(&mut self.config.external_editor_command)
+                            .desired_width(240.0)
+                            .hint_text("notepad.exe \"{file}\""),
+                    );
+                    if resp.changed() || resp.lost_focus() {
+                        let _ = self.config.save();
+                    }
+                },
+            );
         });
 
         theme::settings_section_header(ui, pal, tr(lang, Msg::LabelExtractBehavior));
@@ -227,6 +276,53 @@ impl HyperZipApp {
                 self.config.extract_conflict_policy = p;
                 let _ = self.config.save();
             }
+            let mut gpu_items: Vec<(String, String)> = vec![
+                (
+                    "high-performance".to_string(),
+                    tr(lang, Msg::GpuHighPerformance).to_string(),
+                ),
+                (
+                    "low-power".to_string(),
+                    tr(lang, Msg::GpuLowPower).to_string(),
+                ),
+                ("cpu".to_string(), tr(lang, Msg::GpuCpuOnly).to_string()),
+            ];
+            for (id, name) in &self.gpu_adapters {
+                gpu_items.push((id.clone(), name.clone()));
+            }
+            let current_gpu_idx = gpu_items
+                .iter()
+                .position(|(id, _)| id.eq_ignore_ascii_case(self.config.gpu_adapter.trim()))
+                .unwrap_or(0);
+            let gpu_opts: Vec<(usize, &str)> = gpu_items
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| (i, label.as_str()))
+                .collect();
+            let mut new_gpu_idx: Option<usize> = None;
+            theme::settings_row(
+                ui,
+                pal,
+                theme::Icon::Sliders,
+                tr(lang, Msg::LabelGpuAdapter),
+                Some(tr(lang, Msg::GpuAdapterHint)),
+                |ui| {
+                    new_gpu_idx = theme::check_dropdown(
+                        ui,
+                        pal,
+                        "settings_gpu_adapter",
+                        216.0,
+                        current_gpu_idx,
+                        &gpu_opts,
+                    );
+                },
+            );
+            if let Some(idx) = new_gpu_idx {
+                if let Some((id, _)) = gpu_items.get(idx) {
+                    self.config.gpu_adapter = id.clone();
+                    let _ = self.config.save();
+                }
+            }
         });
 
         theme::settings_section_header(ui, pal, tr(lang, Msg::LabelShellIntegration));
@@ -296,6 +392,7 @@ impl HyperZipApp {
                 match v {
                     "01_smart_extract" => tr(lang, Msg::ShellVerbSmartExtract),
                     "02_extract_each" => tr(lang, Msg::ShellVerbExtractEach),
+                    "02b_extract_and_delete" => tr(lang, Msg::ShellVerbExtractAndDelete),
                     "03_extract_to" => tr(lang, Msg::ShellVerbExtractTo),
                     "04_add_zip" => tr(lang, Msg::ShellVerbAddZip),
                     "04b_add_each_zip" => tr(lang, Msg::ShellVerbAddEachZip),
@@ -304,6 +401,7 @@ impl HyperZipApp {
                     "05_add_7z" => tr(lang, Msg::ShellVerbAdd7z),
                     "06_add_custom" => tr(lang, Msg::ShellVerbAddCustom),
                     "07_hash" => tr(lang, Msg::ShellVerbHash),
+                    "07b_mount_ro" => tr(lang, Msg::ShellVerbMountRo),
                     "08_open_gui" => tr(lang, Msg::ShellVerbOpenGui),
                     _ => "",
                 }

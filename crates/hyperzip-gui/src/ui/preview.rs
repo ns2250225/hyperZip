@@ -16,3 +16,12 @@ mod render;
 mod text;
 
 pub use self::content::{build_preview, PreviewContent, PreviewMode, MAX_PREVIEW_BYTES};
+
+pub(crate) use self::text::{
+    decode_best_effort_text, is_likely_utf8_text, looks_like_editable_text,
+};
+
+/// True when double-clicking this archive entry should open the editor (text/config).
+pub(crate) fn is_editable_text_entry(path: &str) -> bool {
+    looks_like_editable_text(path)
+}

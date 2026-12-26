@@ -7,30 +7,42 @@ impl HyperZipApp {
         pal: &theme::Palette,
         lang: Language,
     ) {
-        let has_archive = self.current_path.is_some() && !self.entries.is_empty();
+        let has_archive =
+            self.current_path.is_some() && (self.in_nested_archive() || !self.entries.is_empty());
         if !has_archive {
             return;
         }
         let dir = self.current_dir.clone();
-        let root_label = self
-            .current_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tr(lang, Msg::ArchiveFallbackName).to_string());
+        let nested_depth = self.nested_depth();
+        let archive_crumbs = self.archive_crumb_labels();
         ui.horizontal(|ui| {
-            if !dir.is_empty()
+            if (!dir.is_empty() || nested_depth > 0)
                 && theme::btn(ui, pal, theme::Btn::new(tr(lang, Msg::BtnUpLevel)).small()).clicked()
             {
-                let parent = dir
-                    .rsplit_once('/')
-                    .map(|(p, _)| p.to_string())
-                    .unwrap_or_default();
-                self.navigate_to_dir(&parent);
+                if !dir.is_empty() {
+                    let parent = dir
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default();
+                    self.navigate_to_dir(&parent);
+                } else {
+                    self.leave_nested_archive();
+                }
             }
-            // 面包屑：点击压缩包名回到顶层，点击任一级目录跳转到该层。
-            if crumb_label(ui, pal, &root_label, true).clicked() {
-                self.navigate_to_dir("");
+            // 面包屑：外层压缩包 / 内层压缩包 / 当前目录各级。
+            // 点击当前压缩包名回到该层根目录；点击上层压缩包名返回对应层级。
+            let crumb_count = archive_crumbs.len();
+            for (i, label) in archive_crumbs.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("/").color(pal.text_subtle));
+                }
+                if crumb_label(ui, pal, label, i == 0).clicked() {
+                    if i + 1 == crumb_count {
+                        self.navigate_to_dir("");
+                    } else {
+                        self.navigate_to_archive_level(i);
+                    }
+                }
             }
             if !dir.is_empty() {
                 let mut acc = String::new();
@@ -55,6 +67,11 @@ impl HyperZipApp {
                     ui.spinner();
                 }
                 let selected = !self.selected_indices.is_empty();
+                let archive_writable = !self.in_nested_archive()
+                    && self
+                        .archive_info
+                        .as_ref()
+                        .is_some_and(|info| format_supports_entry_edit(info.format));
                 if theme::btn(
                     ui,
                     pal,
@@ -70,6 +87,18 @@ impl HyperZipApp {
                 if theme::btn(
                     ui,
                     pal,
+                    theme::Btn::new(tr(lang, Msg::BtnPasteFiles))
+                        .small()
+                        .enabled(archive_writable && !self.busy),
+                )
+                .on_hover_text(tr(lang, Msg::PasteFilesTip))
+                .clicked()
+                {
+                    self.paste_clipboard_files();
+                }
+                if theme::btn(
+                    ui,
+                    pal,
                     theme::Btn::new(tr(lang, Msg::BtnDeleteSelected))
                         .small()
                         .enabled(selected && !self.busy),
@@ -78,6 +107,28 @@ impl HyperZipApp {
                 .clicked()
                 {
                     self.delete_selected_entries();
+                }
+                if theme::pill(
+                    ui,
+                    pal,
+                    tr(lang, Msg::BtnViewGrid),
+                    self.view_mode == ViewMode::Grid,
+                )
+                .on_hover_text(tr(lang, Msg::ViewGridTip))
+                .clicked()
+                {
+                    self.set_view_mode(ViewMode::Grid);
+                }
+                if theme::pill(
+                    ui,
+                    pal,
+                    tr(lang, Msg::BtnViewList),
+                    self.view_mode == ViewMode::List,
+                )
+                .on_hover_text(tr(lang, Msg::ViewListTip))
+                .clicked()
+                {
+                    self.set_view_mode(ViewMode::List);
                 }
             });
         });
@@ -149,14 +200,16 @@ impl HyperZipApp {
                         )
                         .clicked()
                         {
-                            if let Some(p) = rfd::FileDialog::new()
+                            if let Some(files) = rfd::FileDialog::new()
                                 .add_filter(
                                     tr(lang, Msg::CategoryArchivesImages),
                                     hyperzip_core::types::ArchiveFormat::open_dialog_extensions(),
                                 )
-                                .pick_file()
+                                .pick_files()
                             {
-                                self.open_archive(p);
+                                for p in files {
+                                    self.open_archive(p);
+                                }
                             }
                         }
                     });

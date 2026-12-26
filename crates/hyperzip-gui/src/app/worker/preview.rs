@@ -2,13 +2,19 @@ use super::*;
 
 impl HyperZipApp {
     pub(crate) fn preview_entry(&mut self, ctx: &Context, entry_idx: usize) {
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             return;
         };
         let Some(entry) = self.entries.get(entry_idx).cloned() else {
             return;
         };
         if entry.is_dir {
+            return;
+        }
+        // Office documents and CSV/TSV tables are previewed by launching the
+        // associated third-party application on a temp copy (auto write-back on save).
+        if is_external_app_entry(&entry.path) && !self.in_nested_archive() {
+            self.open_entry_in_external_app(ctx, entry_idx);
             return;
         }
         let pwd = if self.session_password.is_empty() {
@@ -24,6 +30,7 @@ impl HyperZipApp {
         self.preview_content = None;
         self.preview_mode = None;
         self.preview_loading = true;
+        self.preview_loading_started = Some(Instant::now());
         self.show_preview = true;
 
         let tx = self.tx.clone();
@@ -57,6 +64,7 @@ impl HyperZipApp {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         self.show_preview = false;
         self.preview_loading = false;
+        self.preview_loading_started = None;
         self.preview_content = None;
         self.preview_entry_idx = None;
         self.preview_mode = None;
@@ -101,7 +109,7 @@ impl HyperZipApp {
     }
 
     pub(crate) fn trigger_virtual_drag_out(&mut self) {
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             return;
         };
         let selected: Vec<ArchiveEntry> = self

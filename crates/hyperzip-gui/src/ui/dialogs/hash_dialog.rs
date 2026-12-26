@@ -121,7 +121,34 @@ impl HyperZipApp {
                 }
                 if let Some(res) = self.qh_result.clone() {
                     if theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::BtnCopy))).clicked() {
-                        ui.ctx().copy_text(res);
+                        ui.ctx().copy_text(res.clone());
+                    }
+                    let save_lbl = match lang {
+                        Language::ZhCn => format!("保存 .{}", self.qh_algo.as_str()),
+                        Language::JaJp => format!(".{} 保存", self.qh_algo.as_str()),
+                        Language::EnUs => format!("Save .{}", self.qh_algo.as_str()),
+                    };
+                    if theme::btn(ui, &pal, theme::Btn::new(&save_lbl)).clicked() {
+                        if let Some(ref p) = self.current_path {
+                            match write_single_checksum_file(p, self.qh_algo, &res) {
+                                Ok(out) => {
+                                    self.qh_error = None;
+                                    self.status_message = format!("Saved -> {}", out.display());
+                                    self.status_is_error = false;
+                                }
+                                Err(e) => self.qh_error = Some(e),
+                            }
+                        }
+                    }
+                    let wf_lbl = match lang {
+                        Language::ZhCn => "继续工作流 (哈希/签名)",
+                        Language::JaJp => "ワークフロー続行 (Hash/署名)",
+                        Language::EnUs => "Open in Hash / Sign",
+                    };
+                    if theme::btn(ui, &pal, theme::Btn::new(wf_lbl)).clicked() {
+                        if let Some(p) = self.current_path.clone() {
+                            self.open_hash_workflow(p, self.qh_algo);
+                        }
                     }
                 }
                 if theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::BtnClose))).clicked() {
@@ -337,189 +364,451 @@ impl HyperZipApp {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
-            let sm2_title = match lang {
-                Language::ZhCn => "SM2 + SM3 国密签名 / 验签",
-                Language::JaJp => "SM2 + SM3 署名 / 検証",
-                Language::EnUs => "SM2 + SM3 Signature / Verify",
+            let sign_title = match lang {
+                Language::ZhCn => "数字签名 / 验签（Ed25519 / ECDSA P-256 / SM2）",
+                Language::JaJp => "デジタル署名 / 検証（Ed25519 / ECDSA P-256 / SM2）",
+                Language::EnUs => "Digital Signature / Verify (Ed25519 / ECDSA P-256 / SM2)",
             };
-            egui::CollapsingHeader::new(RichText::new(sm2_title).strong().color(pal.text))
+            egui::CollapsingHeader::new(RichText::new(sign_title).strong().color(pal.text))
                 .default_open(false)
                 .show(ui, |ui| {
                     let target_path = parse_hash_targets(&self.hash_target)
                         .into_iter()
                         .next()
                         .or_else(|| self.current_path.clone());
+
+                    // Mode switcher: clearly separate "Sign" vs "Verify"
                     ui.horizontal(|ui| {
+                        let sign_tab = match lang {
+                            Language::ZhCn => "我要签名（发布者）",
+                            Language::JaJp => "署名する（発行者）",
+                            Language::EnUs => "Sign File (Sender)",
+                        };
+                        let verify_tab = match lang {
+                            Language::ZhCn => "我要验签（接收者）",
+                            Language::JaJp => "検証する（受信者）",
+                            Language::EnUs => "Verify File (Receiver)",
+                        };
+                        ui.selectable_value(&mut self.sign_mode_verify, false, sign_tab);
+                        ui.selectable_value(&mut self.sign_mode_verify, true, verify_tab);
+                    });
+                    ui.add_space(6.0);
+
+                    if !self.sign_mode_verify {
+                        // ---- SIGN MODE ----
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "算法:",
+                                    Language::JaJp => "方式:",
+                                    Language::EnUs => "Algorithm:",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            for algo in hyperzip_core::SignAlgorithm::ALL {
+                                let label = match (lang, algo) {
+                                    (Language::ZhCn, _) => algo.label(),
+                                    (_, hyperzip_core::SignAlgorithm::Ed25519) => {
+                                        "Ed25519 (Default)"
+                                    }
+                                    (_, hyperzip_core::SignAlgorithm::EcdsaP256) => "ECDSA P-256",
+                                    (_, hyperzip_core::SignAlgorithm::Sm2) => "SM2",
+                                };
+                                if ui
+                                    .selectable_value(&mut self.sign_algo, algo, label)
+                                    .changed()
+                                {
+                                    self.sm2_status = None;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(match lang {
-                                Language::ZhCn => "区分标识 (distid):",
-                                Language::JaJp => "識別子 (distid):",
-                                Language::EnUs => "Dist ID:",
+                                Language::ZhCn => "第 1 步：点击「生成新密钥对」（或载入已有私钥）。私钥自己保管，公钥发给别人。",
+                                Language::JaJp => "手順 1：鍵ペアを生成するか既存の秘密鍵を読み込みます。",
+                                Language::EnUs => "Step 1: Generate a keypair (or load an existing secret key). Keep the secret key private.",
                             })
                             .small()
                             .color(pal.text_muted),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sm2_dist_id).desired_width(180.0),
-                        );
-                        if theme::btn(
-                            ui,
-                            &pal,
-                            theme::Btn::new(match lang {
-                                Language::ZhCn => "生成密钥对",
-                                Language::JaJp => "鍵ペア生成",
-                                Language::EnUs => "Generate Keypair",
-                            }),
-                        )
-                        .clicked()
-                        {
-                            match hyperzip_core::sm2_sign::generate_sm2_keypair(Some(
-                                self.sm2_dist_id.trim(),
-                            )) {
-                                Ok(kp) => {
-                                    self.sm2_secret_key = kp.secret_key_hex.to_string();
-                                    self.sm2_public_key = kp.public_key_hex;
-                                    self.sm2_status = Some((
-                                        true,
-                                        match lang {
-                                            Language::ZhCn => {
-                                                "已生成新的 SM2 密钥对，请妥善保存私钥".into()
-                                            }
-                                            Language::JaJp => {
-                                                "新しい SM2 鍵ペアを生成しました".into()
-                                            }
-                                            Language::EnUs => {
-                                                "Generated new SM2 keypair. Store secret key safely."
-                                                    .into()
-                                            }
-                                        },
-                                    ));
-                                }
-                                Err(e) => self.sm2_status = Some((false, e.to_string())),
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Secret Key:").small().color(pal.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sm2_secret_key)
-                                .password(true)
-                                .desired_width(340.0)
-                                .hint_text("64-char hex"),
-                        );
-                        if theme::btn(
-                            ui,
-                            &pal,
-                            theme::Btn::new(match lang {
-                                Language::ZhCn => "从文件载入",
-                                Language::JaJp => "ファイルから読込",
-                                Language::EnUs => "Load File",
-                            })
-                            .small(),
-                        )
-                        .clicked()
-                        {
-                            if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                match std::fs::read_to_string(&p) {
-                                    Ok(s) => self.sm2_secret_key = s.trim().to_string(),
-                                    Err(e) => self.sm2_status = Some((false, e.to_string())),
-                                }
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Public Key:").small().color(pal.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sm2_public_key)
-                                .desired_width(340.0)
-                                .hint_text("SEC1 hex (optional for verify)"),
-                        );
-                        if theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::BtnCopy)).small())
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::btn(
+                                ui,
+                                &pal,
+                                theme::Btn::new(match lang {
+                                    Language::ZhCn => "生成新密钥对",
+                                    Language::JaJp => "新しい鍵ペア生成",
+                                    Language::EnUs => "Generate Keypair",
+                                }),
+                            )
                             .clicked()
-                            && !self.sm2_public_key.is_empty()
-                        {
-                            ui.ctx().copy_text(self.sm2_public_key.clone());
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(".sm2 File:").small().color(pal.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sm2_sig_path)
-                                .desired_width(340.0)
-                                .hint_text("<target>.sm2"),
-                        );
-                        if theme::btn(ui, &pal, theme::Btn::new("...").small()).clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("SM2 Signature", &["sm2"])
-                                .pick_file()
                             {
-                                self.sm2_sig_path = p.display().to_string();
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let has_target = target_path.is_some();
-                        if theme::btn(
-                            ui,
-                            &pal,
-                            theme::Btn::new(match lang {
-                                Language::ZhCn => "SM2 签名",
-                                Language::JaJp => "SM2 署名",
-                                Language::EnUs => "Sign (SM2)",
-                            })
-                            .primary()
-                            .enabled(has_target && !self.sm2_secret_key.trim().is_empty()),
-                        )
-                        .clicked()
-                        {
-                            if let Some(ref target) = target_path {
-                                let out_path = if self.sm2_sig_path.trim().is_empty() {
-                                    let mut s = target.as_os_str().to_os_string();
-                                    s.push(".sm2");
-                                    PathBuf::from(s)
+                                let dist = if self.sign_algo == hyperzip_core::SignAlgorithm::Sm2 {
+                                    Some(self.sm2_dist_id.trim())
                                 } else {
-                                    PathBuf::from(self.sm2_sig_path.trim())
+                                    None
                                 };
-                                match hyperzip_core::sm2_sign::sign_file_sm2(
-                                    target,
-                                    self.sm2_secret_key.trim(),
-                                    Some(self.sm2_dist_id.trim()),
-                                    Some(&out_path),
-                                    None,
-                                ) {
-                                    Ok(env) => {
-                                        self.sm2_sig_path = out_path.display().to_string();
-                                        self.sm2_public_key = env.public_key_hex;
+                                match hyperzip_core::generate_sign_keypair(self.sign_algo, dist) {
+                                    Ok(kp) => {
+                                        self.sm2_secret_key = kp.secret_key_hex.to_string();
+                                        self.sm2_public_key = kp.public_key_hex;
                                         self.sm2_status = Some((
                                             true,
-                                            format!(
-                                                "OK -> {} (SM3: {}...)",
-                                                out_path.display(),
-                                                &env.sm3_digest[..env.sm3_digest.len().min(16)]
-                                            ),
+                                            match lang {
+                                                Language::ZhCn => format!(
+                                                    "已生成 {} 密钥对，建议点右侧「保存私钥 / 保存公钥」备份。",
+                                                    self.sign_algo.short_name()
+                                                ),
+                                                Language::JaJp => format!(
+                                                    "{} 鍵ペアを生成しました。",
+                                                    self.sign_algo.short_name()
+                                                ),
+                                                Language::EnUs => format!(
+                                                    "Generated {} keypair. Save both keys for later use.",
+                                                    self.sign_algo.short_name()
+                                                ),
+                                            },
                                         ));
                                     }
                                     Err(e) => self.sm2_status = Some((false, e.to_string())),
                                 }
                             }
+                            if theme::btn(
+                                ui,
+                                &pal,
+                                theme::Btn::new(match lang {
+                                    Language::ZhCn => "载入私钥",
+                                    Language::JaJp => "秘密鍵読込",
+                                    Language::EnUs => "Load Key",
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    match std::fs::read_to_string(&p) {
+                                        Ok(s) => self.sm2_secret_key = s.trim().to_string(),
+                                        Err(e) => self.sm2_status = Some((false, e.to_string())),
+                                    }
+                                }
+                            }
+                            if !self.sm2_secret_key.trim().is_empty()
+                                && theme::btn(
+                                    ui,
+                                    &pal,
+                                    theme::Btn::new(match lang {
+                                        Language::ZhCn => "保存私钥",
+                                        Language::JaJp => "秘密鍵保存",
+                                        Language::EnUs => "Save Secret",
+                                    })
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                let default_name = format!(
+                                    "{}_secret.key",
+                                    self.sign_algo.short_name().to_ascii_lowercase()
+                                );
+                                if let Some(out) = rfd::FileDialog::new()
+                                    .set_file_name(&default_name)
+                                    .save_file()
+                                {
+                                    match std::fs::write(&out, self.sm2_secret_key.trim()) {
+                                        Ok(()) => {
+                                            self.sm2_status = Some((
+                                                true,
+                                                format!("已保存私钥 -> {}", out.display()),
+                                            ));
+                                        }
+                                        Err(e) => self.sm2_status = Some((false, e.to_string())),
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "私钥:",
+                                    Language::JaJp => "秘密鍵:",
+                                    Language::EnUs => "Secret:",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sm2_secret_key)
+                                    .password(true)
+                                    .desired_width(340.0)
+                                    .hint_text(match lang {
+                                        Language::ZhCn => "点上方生成或载入",
+                                        Language::JaJp => "上で生成または読込",
+                                        Language::EnUs => "Generate or load above",
+                                    }),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "公钥:",
+                                    Language::JaJp => "公開鍵:",
+                                    Language::EnUs => "Public:",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sm2_public_key)
+                                    .desired_width(340.0)
+                                    .hint_text(match lang {
+                                        Language::ZhCn => "生成或签名后自动显示",
+                                        Language::JaJp => "生成または署名後に表示",
+                                        Language::EnUs => "Shown after keygen or sign",
+                                    }),
+                            );
+                            if !self.sm2_public_key.is_empty() {
+                                if theme::btn(
+                                    ui,
+                                    &pal,
+                                    theme::Btn::new(tr(lang, Msg::BtnCopy)).small(),
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(self.sm2_public_key.clone());
+                                }
+                                if theme::btn(
+                                    ui,
+                                    &pal,
+                                    theme::Btn::new(match lang {
+                                        Language::ZhCn => "保存公钥",
+                                        Language::JaJp => "公開鍵保存",
+                                        Language::EnUs => "Save Pub",
+                                    })
+                                    .small(),
+                                )
+                                .clicked()
+                                {
+                                    let default_name = format!(
+                                        "{}_public.pub",
+                                        self.sign_algo.short_name().to_ascii_lowercase()
+                                    );
+                                    if let Some(out) = rfd::FileDialog::new()
+                                        .set_file_name(&default_name)
+                                        .save_file()
+                                    {
+                                        match std::fs::write(&out, self.sm2_public_key.trim()) {
+                                            Ok(()) => {
+                                                self.sm2_status = Some((
+                                                    true,
+                                                    format!("已保存公钥 -> {}", out.display()),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.sm2_status = Some((false, e.to_string()))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if self.sign_algo == hyperzip_core::SignAlgorithm::Sm2 {
+                            egui::CollapsingHeader::new(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "高级选项（国密区分标识）",
+                                    Language::JaJp => "詳細設定 (distid)",
+                                    Language::EnUs => "Advanced (SM2 distid)",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            )
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("distid:").small());
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.sm2_dist_id)
+                                            .desired_width(180.0),
+                                    );
+                                });
+                            });
                         }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(match lang {
+                                Language::ZhCn => "第 2 步：点击「开始签名」，自动在原文件旁边生成签名文件。",
+                                Language::JaJp => "手順 2：「署名開始」を押して署名ファイルを生成します。",
+                                Language::EnUs => "Step 2: Click Sign to write a signature file next to the target.",
+                            })
+                            .small()
+                            .color(pal.text_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            let has_target = target_path.is_some();
+                            let default_hint = target_path
+                                .as_ref()
+                                .map(|p| self.sign_algo.default_sig_path(p).display().to_string())
+                                .unwrap_or_else(|| "<target>.sig".to_string());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sm2_sig_path)
+                                    .desired_width(340.0)
+                                    .hint_text(default_hint),
+                            );
+                            if theme::btn(
+                                ui,
+                                &pal,
+                                theme::Btn::new(match lang {
+                                    Language::ZhCn => "开始签名",
+                                    Language::JaJp => "署名開始",
+                                    Language::EnUs => "Sign Now",
+                                })
+                                .primary()
+                                .enabled(has_target && !self.sm2_secret_key.trim().is_empty()),
+                            )
+                            .clicked()
+                            {
+                                if let Some(ref target) = target_path {
+                                    let out_path = if self.sm2_sig_path.trim().is_empty() {
+                                        self.sign_algo.default_sig_path(target)
+                                    } else {
+                                        PathBuf::from(self.sm2_sig_path.trim())
+                                    };
+                                    let dist = if self.sign_algo
+                                        == hyperzip_core::SignAlgorithm::Sm2
+                                    {
+                                        Some(self.sm2_dist_id.trim())
+                                    } else {
+                                        None
+                                    };
+                                    match hyperzip_core::sign_file(
+                                        self.sign_algo,
+                                        target,
+                                        self.sm2_secret_key.trim(),
+                                        dist,
+                                        &out_path,
+                                        None,
+                                    ) {
+                                        Ok(env) => {
+                                            self.sm2_sig_path = out_path.display().to_string();
+                                            self.sm2_public_key = env.public_key_hex;
+                                            self.sm2_status = Some((
+                                                true,
+                                                format!(
+                                                    "签名成功 [{}] -> {}",
+                                                    env.algorithm,
+                                                    out_path.display()
+                                                ),
+                                            ));
+                                        }
+                                        Err(e) => self.sm2_status = Some((false, e.to_string())),
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        // ---- VERIFY MODE ----
+                        ui.label(
+                            RichText::new(match lang {
+                                Language::ZhCn => "只需选择签名文件（自动识别 Ed25519 / ECDSA P-256 / SM2），然后点击「开始验签」。",
+                                Language::JaJp => "署名ファイルを選択すると方式を自動判定します。",
+                                Language::EnUs => "Pick the signature file (algorithm is auto-detected), then click Verify.",
+                            })
+                            .small()
+                            .color(pal.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "签名文件:",
+                                    Language::JaJp => "署名ファイル:",
+                                    Language::EnUs => "Signature:",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sm2_sig_path)
+                                    .desired_width(340.0)
+                                    .hint_text("*.sig / *.sm2"),
+                            );
+                            if theme::btn(
+                                ui,
+                                &pal,
+                                theme::Btn::new(match lang {
+                                    Language::ZhCn => "浏览...",
+                                    Language::JaJp => "参照...",
+                                    Language::EnUs => "Browse...",
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Signature File", &["sig", "sm2"])
+                                    .pick_file()
+                                {
+                                    self.sm2_sig_path = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "可信公钥:",
+                                    Language::JaJp => "公開鍵:",
+                                    Language::EnUs => "Trusted Pub:",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sm2_public_key)
+                                    .desired_width(340.0)
+                                    .hint_text(match lang {
+                                        Language::ZhCn => "可选：留空则仅检查文件未被篡改",
+                                        Language::JaJp => "任意：空欄の場合は改ざん検知のみ",
+                                        Language::EnUs => "Optional: leave blank for integrity check",
+                                    }),
+                            );
+                            if theme::btn(
+                                ui,
+                                &pal,
+                                theme::Btn::new(match lang {
+                                    Language::ZhCn => "载入公钥",
+                                    Language::JaJp => "読込",
+                                    Language::EnUs => "Load",
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    match std::fs::read_to_string(&p) {
+                                        Ok(s) => self.sm2_public_key = s.trim().to_string(),
+                                        Err(e) => self.sm2_status = Some((false, e.to_string())),
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let has_target = target_path.is_some();
                         if theme::btn(
                             ui,
                             &pal,
                             theme::Btn::new(match lang {
-                                Language::ZhCn => "SM2 验签",
-                                Language::JaJp => "SM2 検証",
-                                Language::EnUs => "Verify (SM2)",
+                                Language::ZhCn => "开始验签",
+                                Language::JaJp => "検証開始",
+                                Language::EnUs => "Verify Now",
                             })
+                            .primary()
                             .enabled(has_target),
                         )
                         .clicked()
                         {
                             if let Some(ref target) = target_path {
                                 let sig_path = if self.sm2_sig_path.trim().is_empty() {
-                                    let mut s = target.as_os_str().to_os_string();
-                                    s.push(".sm2");
-                                    PathBuf::from(s)
+                                    self.sign_algo.default_sig_path(target)
                                 } else {
                                     PathBuf::from(self.sm2_sig_path.trim())
                                 };
@@ -528,34 +817,34 @@ impl HyperZipApp {
                                 } else {
                                     Some(self.sm2_public_key.trim())
                                 };
-                                match hyperzip_core::sm2_sign::verify_file_sm2(
-                                    target,
-                                    &sig_path,
-                                    pk,
-                                    None,
-                                ) {
+                                match hyperzip_core::verify_file(target, &sig_path, pk, None) {
                                     Ok(rep) if rep.ok => {
                                         self.sm2_status = Some((
                                             true,
                                             format!(
-                                                "PASSED (SM3: {}...)",
-                                                &rep.actual_sm3[..rep.actual_sm3.len().min(16)]
+                                                "验签通过 [{}]（{} 一致，文件未被篡改）",
+                                                rep.algorithm, rep.digest_algo
                                             ),
                                         ));
                                     }
                                     Ok(rep) => {
                                         self.sm2_status = Some((
                                             false,
-                                            rep.error.unwrap_or_else(|| "Signature mismatch".into()),
+                                            format!(
+                                                "验签失败 [{}]：{}",
+                                                rep.algorithm,
+                                                rep.error.unwrap_or_else(|| "Signature mismatch".into())
+                                            ),
                                         ));
                                     }
                                     Err(e) => self.sm2_status = Some((false, e.to_string())),
                                 }
                             }
                         }
-                    });
+                    }
+
                     if let Some((ok, ref msg)) = self.sm2_status {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(msg)
                                 .small()
@@ -563,6 +852,149 @@ impl HyperZipApp {
                         );
                     }
                 });
+            if !self.hash_history.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let hist_title = match lang {
+                    Language::ZhCn => format!("历史计算记录 ({})", self.hash_history.len()),
+                    Language::JaJp => format!("計算履歴 ({})", self.hash_history.len()),
+                    Language::EnUs => format!("Hash History ({})", self.hash_history.len()),
+                };
+                let mut clear_hist = false;
+                let mut fill_target: Option<(PathBuf, String)> = None;
+                let mut save_entry: Option<(PathBuf, String, String)> = None;
+                egui::CollapsingHeader::new(RichText::new(hist_title).strong().color(pal.text))
+                    .default_open(self.hash_results.is_empty())
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::ZhCn => "结果已持久化保存，关闭软件不会丢失。",
+                                    Language::JaJp => {
+                                        "結果は自動保存され、再起動後も保持されます。"
+                                    }
+                                    Language::EnUs => "Saved automatically across restarts.",
+                                })
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::btn(
+                                        ui,
+                                        &pal,
+                                        theme::Btn::new(tr(lang, Msg::BtnClear)).small(),
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_hist = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("hz_hash_history_scroll")
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                for entry in &self.hash_history {
+                                    let fname = entry
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| entry.path.display().to_string());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(format!("[{}]", entry.algo))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(pal.accent),
+                                        );
+                                        ui.label(RichText::new(&fname).size(11.5).color(pal.text))
+                                            .on_hover_text(entry.path.display().to_string());
+                                        ui.label(
+                                            RichText::new(&entry.computed_at)
+                                                .size(10.5)
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.digest)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .selectable(true),
+                                        );
+                                        if theme::btn(
+                                            ui,
+                                            &pal,
+                                            theme::Btn::new(tr(lang, Msg::BtnCopy)).small(),
+                                        )
+                                        .clicked()
+                                        {
+                                            ui.ctx().copy_text(entry.digest.clone());
+                                        }
+                                        let save_lbl = match lang {
+                                            Language::ZhCn => format!("保存 .{}", entry.algo),
+                                            Language::JaJp => format!(".{} 保存", entry.algo),
+                                            Language::EnUs => format!("Save .{}", entry.algo),
+                                        };
+                                        if theme::btn(ui, &pal, theme::Btn::new(&save_lbl).small())
+                                            .clicked()
+                                        {
+                                            save_entry = Some((
+                                                entry.path.clone(),
+                                                entry.algo.clone(),
+                                                entry.digest.clone(),
+                                            ));
+                                        }
+                                        let use_lbl = match lang {
+                                            Language::ZhCn => "填入目标",
+                                            Language::JaJp => "対象にセット",
+                                            Language::EnUs => "Use Target",
+                                        };
+                                        if theme::btn(ui, &pal, theme::Btn::new(use_lbl).small())
+                                            .clicked()
+                                        {
+                                            fill_target =
+                                                Some((entry.path.clone(), entry.algo.clone()));
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+                if clear_hist {
+                    self.clear_hash_history();
+                }
+                if let Some((path, algo_str)) = fill_target {
+                    self.hash_target = path.display().to_string();
+                    if let Some(a) = parse_hash_algorithm(&algo_str) {
+                        self.hash_export_algo = a;
+                    }
+                }
+                if let Some((path, algo_str, digest)) = save_entry {
+                    if let Some(a) = parse_hash_algorithm(&algo_str) {
+                        match write_single_checksum_file(&path, a, &digest) {
+                            Ok(out) => {
+                                self.status_message = format!("Saved -> {}", out.display());
+                                self.status_is_error = false;
+                            }
+                            Err(e) => {
+                                self.status_message = e;
+                                self.status_is_error = true;
+                            }
+                        }
+                    }
+                }
+            }
             ui.add_space(6.0);
         });
         if close_clicked {

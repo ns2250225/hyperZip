@@ -3,6 +3,12 @@ use super::*;
 impl HyperZipApp {
     pub(super) fn handle_adv_top_action(&mut self, action: AdvTopAction) {
         match action {
+            AdvTopAction::NewWindow => {
+                self.spawn_new_window(Vec::new());
+            }
+            AdvTopAction::OpenInNewWindow => {
+                self.open_current_in_new_window();
+            }
             AdvTopAction::Diff => {
                 if let Some(p) = self.current_path.clone() {
                     if self.diff_base.trim().is_empty() {
@@ -34,6 +40,18 @@ impl HyperZipApp {
                 ));
             }
             AdvTopAction::Recovery => self.dialog = ActiveDialog::Recovery,
+            AdvTopAction::Mount => {
+                if !hyperzip_core::mount::is_mount_available() {
+                    self.status_message =
+                        tr(self.config.language, Msg::MountWinFspMissing).to_string();
+                    self.status_is_error = true;
+                } else if self.current_path.is_none() {
+                    self.status_message = tr(self.config.language, Msg::MountNoArchive).to_string();
+                    self.status_is_error = true;
+                } else {
+                    self.mount_modal = Some(MountDialogState::new(self.current_path.as_deref()));
+                }
+            }
         }
     }
 

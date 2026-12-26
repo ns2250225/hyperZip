@@ -110,15 +110,7 @@ impl HyperZipApp {
                 self.dialog = ActiveDialog::Compress;
             }
             if theme::btn(ui, pal, theme::Btn::new(tr(lang, Msg::BtnOpen))).clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        tr(lang, Msg::CategoryArchivesImages),
-                        hyperzip_core::types::ArchiveFormat::open_dialog_extensions(),
-                    )
-                    .pick_file()
-                {
-                    self.open_archive(p);
-                }
+                self.pick_and_open_archives();
             }
             let has_archive = self.current_path.is_some();
             let smart_extract = self.config.smart_extract_enabled;
@@ -180,6 +172,15 @@ impl HyperZipApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         theme::menu_frame(pal).show(ui, |ui| {
                             ui.set_min_width(224.0);
+                            if theme::menu_item(ui, pal, tr(lang, Msg::MenuNewWindow)).clicked() {
+                                adv_action = Some(AdvTopAction::NewWindow);
+                            }
+                            if theme::menu_item(ui, pal, tr(lang, Msg::MenuOpenInNewWindow))
+                                .clicked()
+                            {
+                                adv_action = Some(AdvTopAction::OpenInNewWindow);
+                            }
+                            ui.separator();
                             if theme::menu_item(ui, pal, tr(lang, Msg::MenuDiffPatch)).clicked() {
                                 adv_action = Some(AdvTopAction::Diff);
                             }
@@ -208,6 +209,11 @@ impl HyperZipApp {
                             if theme::menu_item(ui, pal, tr(lang, Msg::MenuPar2Recovery)).clicked()
                             {
                                 adv_action = Some(AdvTopAction::Recovery);
+                            }
+                            ui.separator();
+                            if theme::menu_item(ui, pal, tr(lang, Msg::MenuReadOnlyMount)).clicked()
+                            {
+                                adv_action = Some(AdvTopAction::Mount);
                             }
                         });
                     });

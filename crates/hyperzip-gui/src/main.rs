@@ -55,10 +55,85 @@ fn collect_bare_paths_tail(args: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn parse_launch_action() -> LaunchAction {
+/// Spawn one detached keeper process per archive for the Explorer "挂载为只读磁盘" verb.
+///
+/// The keeper owns the WinFsp dispatcher, so the read-only drive keeps working
+/// independently of this (windowless) launcher process.
+fn spawn_mount_keepers(archives: &[PathBuf]) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    for archive in archives {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--mount-keepalive").arg(archive);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+/// Keeper process: owns one read-only mount and keeps it alive until it is unmounted.
+fn run_mount_keepalive(archive: &std::path::Path, lang: crate::ui::i18n::Language) {
+    use crate::ui::i18n::{tr, Msg};
+
+    if !hyperzip_core::mount::is_mount_available() {
+        show_mount_error(tr(lang, Msg::MountWinFspMissing));
+        return;
+    }
+    if !hyperzip_core::mount::is_mountable(archive) {
+        show_mount_error(tr(lang, Msg::MountUnsupportedFormat));
+        return;
+    }
+
+    let opts = hyperzip_core::mount::MountOptions {
+        password: None,
+        use_vault: true,
+        encoding: hyperzip_core::encoding::EncodingChoice::Auto,
+        drive: None,
+        label: None,
+    };
+    let handle = match hyperzip_core::mount::mount_archive(archive, &opts) {
+        Ok(h) => h,
+        Err(e) => {
+            show_mount_error(&tr(lang, Msg::MountFail).replace("{error}", &e.to_string()));
+            return;
+        }
+    };
+    let drive = handle.drive();
+    let _ = hyperzip_core::mount::register_mount(&handle, archive);
+    if let Some(d) = drive {
+        // Show the mounted volume right away — that is the point of a one-click mount.
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("{d}:\\"))
+            .spawn();
+    }
+
+    // Block until the drive goes away (Explorer eject, `hzip unmount`, or the GUI).
+    let _ = handle.wait();
+    handle.stop();
+    if let Some(d) = drive {
+        hyperzip_core::mount::unregister_mount(d);
+    }
+}
+
+/// Surface a mount failure in a native message box (this process has no window).
+fn show_mount_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_title("HyperZip")
+        .set_description(text)
+        .show();
+}
+
+fn parse_launch_action() -> (LaunchAction, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut action = LaunchAction::Normal;
+    let mut new_window = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -67,11 +142,15 @@ fn parse_launch_action() -> LaunchAction {
                 hyperzip_core::config::set_portable_mode(true);
                 i += 1;
             }
+            "--new-window" => {
+                new_window = true;
+                i += 1;
+            }
             "--register-shell" => {
-                return LaunchAction::RegisterShellSilent;
+                return (LaunchAction::RegisterShellSilent, new_window);
             }
             "--unregister-shell" => {
-                return LaunchAction::UnregisterShellSilent;
+                return (LaunchAction::UnregisterShellSilent, new_window);
             }
             "--smart-extract" => {
                 let (paths, next) = collect_path_args(&args, i + 1);
@@ -129,6 +208,25 @@ fn parse_launch_action() -> LaunchAction {
                 }
                 i = next;
             }
+            "--extract-and-delete" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::ExtractAndDelete(paths);
+                }
+                i = next;
+            }
+            "--append-to" => {
+                if i + 1 < args.len() {
+                    let archive = sanitize_arg_path(&args[i + 1]);
+                    let (files, next) = collect_path_args(&args, i + 2);
+                    if !files.is_empty() {
+                        action = LaunchAction::AppendTo { archive, files };
+                    }
+                    i = next;
+                } else {
+                    i += 1;
+                }
+            }
             "--convert-to-7z" => {
                 let (paths, next) = collect_path_args(&args, i + 1);
                 if !paths.is_empty() {
@@ -157,6 +255,20 @@ fn parse_launch_action() -> LaunchAction {
                 }
                 i = next;
             }
+            "--mount-ro" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::MountReadOnly(paths);
+                }
+                i = next;
+            }
+            "--mount-keepalive" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if let Some(first) = paths.first().cloned() {
+                    action = LaunchAction::MountKeepalive(first);
+                }
+                i = next;
+            }
             other if !other.starts_with('-') => {
                 // Collect the whole trailing run of bare paths (a Windows drag-and-drop multi-selection).
                 // Classify the batch below so dropping loose files opens the "compress these"
@@ -171,12 +283,12 @@ fn parse_launch_action() -> LaunchAction {
         }
     }
 
-    action
+    (action, new_window)
 }
 
 fn main() -> eframe::Result<()> {
     let launch_instant = Instant::now();
-    let mut launch_action = parse_launch_action();
+    let (mut launch_action, new_window) = parse_launch_action();
 
     // 用户语言需要在创建窗口 / 弹出原生对话框之前确定，否则初始标题会固定成简体中文。
     let boot_cfg = hyperzip_core::config::HyperConfig::load();
@@ -229,6 +341,23 @@ fn main() -> eframe::Result<()> {
             let _ = hyperzip_win::shell_reg::unregister_shell_integration();
             return Ok(());
         }
+        LaunchAction::MountReadOnly(paths) => {
+            // Windowless launcher: hand each mount to a detached keeper process so the
+            // read-only drive stays available after Explorer closes this invocation.
+            if !hyperzip_core::mount::is_mount_available() {
+                show_mount_error(crate::ui::i18n::tr(
+                    ui_lang,
+                    crate::ui::i18n::Msg::MountWinFspMissing,
+                ));
+                return Ok(());
+            }
+            spawn_mount_keepers(&paths);
+            return Ok(());
+        }
+        LaunchAction::MountKeepalive(archive) => {
+            run_mount_keepalive(&archive, ui_lang);
+            return Ok(());
+        }
         LaunchAction::QuickAddZip(paths) => match coalesce_shell_batch("add_zip", paths) {
             Some(merged) => launch_action = LaunchAction::QuickAddZip(merged),
             None => return Ok(()), // Sibling process joined Leader's batch; exit silently
@@ -253,6 +382,12 @@ fn main() -> eframe::Result<()> {
             Some(merged) => launch_action = LaunchAction::ExtractEach(merged),
             None => return Ok(()),
         },
+        LaunchAction::ExtractAndDelete(paths) => {
+            match coalesce_shell_batch("extract_and_delete", paths) {
+                Some(merged) => launch_action = LaunchAction::ExtractAndDelete(merged),
+                None => return Ok(()),
+            }
+        }
         LaunchAction::SmartExtract(paths) => match coalesce_shell_batch("smart_extract", paths) {
             Some(merged) => launch_action = LaunchAction::SmartExtract(merged),
             None => return Ok(()),
@@ -287,6 +422,21 @@ fn main() -> eframe::Result<()> {
         _ => {}
     }
 
+    // Single-instance forwarding: unless explicitly detached via `--new-window`,
+    // forward opened files to the running main window so they open as tabs.
+    if !new_window {
+        let forward_paths: Option<Vec<PathBuf>> = match &launch_action {
+            LaunchAction::Normal => Some(Vec::new()),
+            LaunchAction::OpenPaths(paths) => Some(paths.clone()),
+            _ => None,
+        };
+        if let Some(paths) = forward_paths {
+            if app::single_instance::try_forward_to_existing_instance(&paths) {
+                return Ok(());
+            }
+        }
+    }
+
     // 用户勾选过的扩展名在每次正常启动时重新绑定当前可执行文件，
     // 使升级 / 移动安装目录后默认打开方式依然指向本程序。
     if matches!(launch_action, LaunchAction::Normal) && !boot_cfg.default_archive_exts.is_empty() {
@@ -307,6 +457,7 @@ fn main() -> eframe::Result<()> {
             | LaunchAction::QuickAddEachZip(_)
             | LaunchAction::QuickAddEach7z(_)
             | LaunchAction::ExtractEach(_)
+            | LaunchAction::ExtractAndDelete(_)
     );
 
     let window_title = {
@@ -318,6 +469,8 @@ fn main() -> eframe::Result<()> {
             LaunchAction::ExtractToDest { .. } => tr(lang, Msg::LaunchTitleExtractTo),
             LaunchAction::QuickAddZip(_) => tr(lang, Msg::LaunchTitleQuickZip),
             LaunchAction::QuickAdd7z(_) => tr(lang, Msg::LaunchTitleQuick7z),
+            LaunchAction::ExtractAndDelete(_) => tr(lang, Msg::LaunchTitleExtractAndDelete),
+            LaunchAction::AppendTo { .. } => tr(lang, Msg::LaunchTitleAppend),
             LaunchAction::HashFiles(_) => tr(lang, Msg::LaunchTitleHash),
             _ => tr(lang, Msg::LaunchTitleGeneric),
         };
@@ -327,7 +480,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let initial_size = if is_quick_shell_task {
-        [560.0, 270.0]
+        [760.0, 420.0]
     } else {
         [1180.0, 740.0]
     };
@@ -336,7 +489,7 @@ fn main() -> eframe::Result<()> {
         .with_title(window_title)
         .with_inner_size(initial_size)
         .with_min_inner_size(if is_quick_shell_task {
-            [460.0, 200.0]
+            [540.0, 300.0]
         } else {
             [800.0, 520.0]
         })
@@ -369,6 +522,7 @@ fn main() -> eframe::Result<()> {
                 cc,
                 launch_action,
                 launch_instant,
+                !new_window && !is_quick_shell_task,
             )))
         }),
     )

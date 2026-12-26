@@ -20,6 +20,15 @@ pub enum LaunchAction {
     QuickAddEachZip(Vec<PathBuf>),
     QuickAddEach7z(Vec<PathBuf>),
     ExtractEach(Vec<PathBuf>),
+    /// Right-click "解压并删除原包": smart-extract each archive, then remove the
+    /// original archive together with all of its split volumes on success.
+    ExtractAndDelete(Vec<PathBuf>),
+    /// Drag files from Explorer onto an archive icon ("追加"): append the dropped
+    /// files to the target archive.
+    AppendTo {
+        archive: PathBuf,
+        files: Vec<PathBuf>,
+    },
     ConvertBatchTo7z(Vec<PathBuf>),
     ConvertBatchToTarZst(Vec<PathBuf>),
     AddDialog(Vec<PathBuf>),
@@ -28,6 +37,13 @@ pub enum LaunchAction {
     /// onto the exe icon). The batch is classified in `dispatch_launch_action`: known archive
     /// files are opened, everything else is presented as a "compress these files" task.
     OpenPaths(Vec<PathBuf>),
+    /// Explorer verb "挂载为只读磁盘": mount one or more archives as read-only drives.
+    ///
+    /// Handled in `main()` before any window is created — a detached keeper process owns
+    /// the WinFsp mount so the drive outlives the Explorer-launched window.
+    MountReadOnly(Vec<PathBuf>),
+    /// Internal helper process that owns a read-only mount until it is unmounted.
+    MountKeepalive(PathBuf),
 }
 
 pub(crate) fn is_desktop_dir(path: &Path) -> bool {
@@ -44,37 +60,12 @@ impl HyperZipApp {
         match action {
             LaunchAction::Normal
             | LaunchAction::RegisterShellSilent
-            | LaunchAction::UnregisterShellSilent => {}
+            | LaunchAction::UnregisterShellSilent
+            // Mounting is fully handled in `main()` before the window exists.
+            | LaunchAction::MountReadOnly(_)
+            | LaunchAction::MountKeepalive(_) => {}
 
             LaunchAction::SmartExtract(archives) => {
-                if archives.len() > 1 {
-                    let first = archives[0].clone();
-                    let dest = first
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf();
-                    let count = archives.len();
-                    self.current_path = Some(first);
-                    self.quick_task = Some(QuickTaskState {
-                        title: crate::ui::i18n::tr(
-                            self.config.language,
-                            crate::ui::i18n::Msg::BatchSmartExtract,
-                        )
-                        .replace("{count}", &count.to_string()),
-                        source_paths: archives.clone(),
-                        dest_path: dest,
-                        kind: QuickTaskKind::ExtractEach,
-                        result_path: None,
-                        reveal_file: false,
-                        completed_at: None,
-                        auto_close: true,
-                        password_needed: false,
-                        confirm_new_folder: None,
-                    });
-                    self.run_extract_each_with(archives, None);
-                    return;
-                }
                 let Some(first) = archives.first().cloned() else {
                     return;
                 };
@@ -83,12 +74,13 @@ impl HyperZipApp {
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
-                let title = if archives.len() > 1 {
+                let count = archives.len();
+                let title = if count > 1 {
                     crate::ui::i18n::tr(
                         self.config.language,
                         crate::ui::i18n::Msg::BatchSmartExtract,
                     )
-                    .replace("{count}", &archives.len().to_string())
+                    .replace("{count}", &count.to_string())
                 } else {
                     crate::ui::i18n::tr(
                         self.config.language,
@@ -96,12 +88,16 @@ impl HyperZipApp {
                     )
                     .to_string()
                 };
-                self.current_path = Some(first.clone());
+                self.current_path = Some(first);
                 self.quick_task = Some(QuickTaskState {
                     title,
-                    source_paths: archives,
-                    dest_path: dest.clone(),
-                    kind: QuickTaskKind::SmartExtract,
+                    source_paths: archives.clone(),
+                    dest_path: dest,
+                    kind: if count > 1 {
+                        QuickTaskKind::ExtractEach
+                    } else {
+                        QuickTaskKind::SmartExtract
+                    },
                     result_path: None,
                     reveal_file: false,
                     completed_at: None,
@@ -109,7 +105,20 @@ impl HyperZipApp {
                     password_needed: false,
                     confirm_new_folder: None,
                 });
-                self.run_extract_for(first, dest, true, Vec::new());
+                let opts = self.extract_options_for(true, Vec::new(), self.conflict_policy(), false);
+                for archive in archives {
+                    let archive_dest = archive
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    self.enqueue(QueueOp::Extract {
+                        archive_path: archive,
+                        dest: archive_dest,
+                        opts: opts.clone(),
+                        delete_after_extract: self.config.delete_archive_after_extract,
+                    });
+                }
             }
 
             LaunchAction::ExtractHere(archives) => {
@@ -228,7 +237,12 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_with(out, sources, opts);
+                self.enqueue(QueueOp::Compress {
+                    out_path: out,
+                    inputs: sources,
+                    opts,
+                    sfx: None,
+                });
             }
 
             LaunchAction::QuickAdd7z(sources) => {
@@ -262,13 +276,40 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_with(out, sources, opts);
+                self.enqueue(QueueOp::Compress {
+                    out_path: out,
+                    inputs: sources,
+                    opts,
+                    sfx: None,
+                });
             }
 
             LaunchAction::QuickAddEachZip(sources) => {
                 if sources.is_empty() {
                     return;
                 }
+                let dest = sources[0]
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let title = crate::ui::i18n::tr(
+                    self.config.language,
+                    crate::ui::i18n::Msg::BatchQuickZip,
+                )
+                .replace("{count}", &sources.len().to_string());
+                self.quick_task = Some(QuickTaskState {
+                    title,
+                    source_paths: sources.clone(),
+                    dest_path: dest,
+                    kind: QuickTaskKind::QuickAddZip,
+                    result_path: None,
+                    reveal_file: true,
+                    completed_at: None,
+                    auto_close: true,
+                    password_needed: false,
+                    confirm_new_folder: None,
+                });
                 let opts = CompressOptions {
                     format: Some(hyperzip_core::ArchiveFormat::Zip),
                     preset: CompressionPreset::Fast,
@@ -277,13 +318,43 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_each_with(sources, hyperzip_core::ArchiveFormat::Zip, opts);
+                for src in sources {
+                    let out = compute_unique_archive_path(&src, "zip");
+                    self.enqueue(QueueOp::Compress {
+                        out_path: out,
+                        inputs: vec![src],
+                        opts: opts.clone(),
+                        sfx: None,
+                    });
+                }
             }
 
             LaunchAction::QuickAddEach7z(sources) => {
                 if sources.is_empty() {
                     return;
                 }
+                let dest = sources[0]
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let title = crate::ui::i18n::tr(
+                    self.config.language,
+                    crate::ui::i18n::Msg::BatchQuick7z,
+                )
+                .replace("{count}", &sources.len().to_string());
+                self.quick_task = Some(QuickTaskState {
+                    title,
+                    source_paths: sources.clone(),
+                    dest_path: dest,
+                    kind: QuickTaskKind::QuickAdd7z,
+                    result_path: None,
+                    reveal_file: true,
+                    completed_at: None,
+                    auto_close: true,
+                    password_needed: false,
+                    confirm_new_folder: None,
+                });
                 let opts = CompressOptions {
                     format: Some(hyperzip_core::ArchiveFormat::SevenZ),
                     preset: CompressionPreset::Ultra,
@@ -292,7 +363,100 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_each_with(sources, hyperzip_core::ArchiveFormat::SevenZ, opts);
+                for src in sources {
+                    let out = compute_unique_archive_path(&src, "7z");
+                    self.enqueue(QueueOp::Compress {
+                        out_path: out,
+                        inputs: vec![src],
+                        opts: opts.clone(),
+                        sfx: None,
+                    });
+                }
+            }
+
+            LaunchAction::ExtractAndDelete(archives) => {
+                let Some(first) = archives.first().cloned() else {
+                    return;
+                };
+                let dest = first
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let count = archives.len();
+                let title = if count > 1 {
+                    crate::ui::i18n::tr(
+                        self.config.language,
+                        crate::ui::i18n::Msg::BatchSmartExtract,
+                    )
+                    .replace("{count}", &count.to_string())
+                } else {
+                    crate::ui::i18n::tr(
+                        self.config.language,
+                        crate::ui::i18n::Msg::ExtractAndDeleteLabel,
+                    )
+                    .to_string()
+                };
+                self.current_path = Some(first);
+                self.quick_task = Some(QuickTaskState {
+                    title,
+                    source_paths: archives.clone(),
+                    dest_path: dest,
+                    kind: if count > 1 {
+                        QuickTaskKind::ExtractEach
+                    } else {
+                        QuickTaskKind::SmartExtract
+                    },
+                    result_path: None,
+                    reveal_file: false,
+                    completed_at: None,
+                    auto_close: true,
+                    password_needed: false,
+                    confirm_new_folder: None,
+                });
+                let opts = self.extract_options_for(true, Vec::new(), self.conflict_policy(), false);
+                for archive in archives {
+                    let archive_dest = archive
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    self.enqueue(QueueOp::Extract {
+                        archive_path: archive,
+                        dest: archive_dest,
+                        opts: opts.clone(),
+                        delete_after_extract: true,
+                    });
+                }
+            }
+
+            LaunchAction::AppendTo { archive, files } => {
+                if files.is_empty() {
+                    return;
+                }
+                let name = archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| archive.display().to_string());
+                self.current_path = Some(archive.clone());
+                self.status_message = crate::ui::i18n::tr(
+                    self.config.language,
+                    crate::ui::i18n::Msg::AppendEnqueued,
+                )
+                .replace("{name}", &name)
+                .replace("{count}", &files.len().to_string());
+                self.status_is_error = false;
+                let core_mode = self.config.default_core_mode;
+                self.enqueue(QueueOp::ModifyArchive {
+                    archive,
+                    target_dir: String::new(),
+                    add_inputs: files,
+                    delete_paths: Vec::new(),
+                    new_comment: None,
+                    password: None,
+                    use_vault: true,
+                    core_mode,
+                });
             }
 
             LaunchAction::ExtractEach(archives) => {
@@ -323,7 +487,20 @@ impl HyperZipApp {
                     password_needed: false,
                     confirm_new_folder: None,
                 });
-                self.run_extract_each_with(archives, None);
+                let opts = self.extract_options_for(true, Vec::new(), self.conflict_policy(), false);
+                for archive in archives {
+                    let archive_dest = archive
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    self.enqueue(QueueOp::Extract {
+                        archive_path: archive,
+                        dest: archive_dest,
+                        opts: opts.clone(),
+                        delete_after_extract: self.config.delete_archive_after_extract,
+                    });
+                }
             }
 
             LaunchAction::ConvertBatchTo7z(archives) => {
@@ -391,9 +568,8 @@ impl HyperZipApp {
                     }
                 }
 
-                if let Some(first_archive) = archives.first() {
-                    // Open the first archive; extra archives are not auto-opened (kept simple).
-                    self.open_archive(first_archive.clone());
+                for archive in &archives {
+                    self.open_archive(archive.clone());
                 }
 
                 if !loose.is_empty() {

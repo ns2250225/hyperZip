@@ -7,6 +7,7 @@ use crate::ui::theme;
 mod compress;
 mod hash_dialog;
 mod modals;
+mod mount;
 mod operation_dialogs;
 mod password;
 mod recovery;

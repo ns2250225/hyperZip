@@ -269,8 +269,13 @@ pub(crate) fn build_name_lower(entries: &[ArchiveEntry]) -> Vec<String> {
 mod browse;
 mod clipboard;
 mod compress;
+mod drop;
+mod edit;
 mod events;
+mod external_app;
 mod extract;
 mod maintenance;
 mod preview;
 mod search;
+
+pub(crate) use edit::{format_supports_entry_edit, is_external_app_entry};

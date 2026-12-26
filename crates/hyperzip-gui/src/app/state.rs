@@ -55,6 +55,47 @@ impl BatchConvertDialogState {
     }
 }
 
+/// State of the optional WinFsp read-only mount dialog.
+pub(crate) struct MountDialogState {
+    pub drives: Vec<char>,
+    pub drive_idx: usize,
+    pub label: String,
+    pub password: String,
+    pub show_password: bool,
+    pub use_vault: bool,
+    pub status: String,
+    pub is_error: bool,
+    pub active: Vec<hyperzip_core::mount::MountRecord>,
+}
+
+impl MountDialogState {
+    pub fn new(archive: Option<&std::path::Path>) -> Self {
+        let drives = hyperzip_core::mount::free_drives();
+        let label = archive
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            drives,
+            drive_idx: 0,
+            label,
+            password: String::new(),
+            show_password: false,
+            use_vault: true,
+            status: String::new(),
+            is_error: false,
+            active: {
+                hyperzip_core::mount::prune_stale_mounts();
+                hyperzip_core::mount::active_mounts()
+            },
+        }
+    }
+
+    pub fn selected_drive(&self) -> Option<char> {
+        self.drives.get(self.drive_idx).copied()
+    }
+}
+
 /// User choice when dropping files into a read-only container (e.g. .rar).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadonlyDropChoice {
@@ -121,6 +162,8 @@ pub(crate) enum ConfirmAction {
     SecurityBypass(Box<PendingExtractRetry>),
     /// Close the settings dialog and discard unsaved shell-menu edits.
     DiscardShellChanges,
+    /// Discard unsaved built-in editor changes and close the editor modal.
+    DiscardEditorChanges,
 }
 
 /// Pending generic confirmation modal (Standard `showConfirm`).
@@ -177,13 +220,35 @@ pub(crate) struct QuickTaskState {
     pub(crate) confirm_new_folder: Option<ConfirmNewFolderState>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkerMsg {
     Progress(ProgressEvent),
     ArchiveLoaded {
+        tab_id: u64,
         info: ArchiveInfo,
         entries: Arc<Vec<ArchiveEntry>>,
         name_lower: Arc<Vec<String>>,
         risk_report: ArchiveRiskReport,
+    },
+    ArchiveLoadError {
+        tab_id: u64,
+        error: String,
+    },
+    /// A nested archive entry finished materializing + listing.
+    NestedLoaded {
+        tab_id: u64,
+        seq: u64,
+        temp_path: PathBuf,
+        info: ArchiveInfo,
+        entries: Arc<Vec<ArchiveEntry>>,
+        name_lower: Arc<Vec<String>>,
+        risk_report: ArchiveRiskReport,
+    },
+    /// A nested archive entry could not be read or parsed.
+    NestedLoadFailed {
+        tab_id: u64,
+        seq: u64,
+        error: String,
     },
     /// Background filter/sort pass finished. `seq` guards against stale results.
     FilterSortDone {
@@ -202,6 +267,7 @@ pub(crate) enum WorkerMsg {
         result_path: Option<PathBuf>,
         reveal_file: bool,
     },
+    #[allow(dead_code)]
     BatchExtractFinished {
         ok: usize,
         failed: usize,
@@ -236,8 +302,10 @@ pub(crate) enum WorkerMsg {
         count: usize,
     },
     ManifestDone(ManifestVerifyReport),
+    #[allow(dead_code)]
     Par2CreateDone(Par2CreateReport),
     Par2VerifyDone(Par2VerifyReport),
+    #[allow(dead_code)]
     Par2RepairDone(Par2RepairReport),
     HealthDone {
         seq: u64,
@@ -281,6 +349,205 @@ pub(crate) enum WorkerMsg {
         size: u64,
         result: Result<Vec<u8>, String>,
     },
+    /// Background grid thumbnail decode finished.
+    ThumbLoaded {
+        gen: u64,
+        tab_id: u64,
+        entry_idx: usize,
+        result: Result<ThumbImage, String>,
+    },
+    /// Background read for the built-in editor finished.
+    EditLoaded {
+        seq: u64,
+        entry_idx: usize,
+        archive: PathBuf,
+        path: String,
+        result: Result<Vec<u8>, String>,
+        truncated: bool,
+        prefer_external: bool,
+    },
+    /// Built-in or external write-back succeeded.
+    EntrySaveDone {
+        origin: EditSaveOrigin,
+        archive: PathBuf,
+        entry_path: String,
+        session_id: Option<u64>,
+        bytes_written: usize,
+    },
+    /// Built-in or external write-back failed.
+    EntrySaveFailed {
+        origin: EditSaveOrigin,
+        archive: PathBuf,
+        entry_path: String,
+        session_id: Option<u64>,
+        error: String,
+    },
+    /// Watcher detected a save from the external editor.
+    ExternalEditChanged {
+        session_id: u64,
+        bytes: Vec<u8>,
+    },
+    /// The third-party app launch for an Office/CSV entry finished (or failed).
+    ExternalDocOpened {
+        session_id: u64,
+        initial_hash: u64,
+        result: Result<(), String>,
+    },
+    /// Cross-archive entry copy (drag & drop) succeeded.
+    CrossCopyDone {
+        archive: PathBuf,
+        message: String,
+        restore_dir: String,
+    },
+    /// Cross-archive entry copy failed.
+    CrossCopyFailed {
+        archive: PathBuf,
+        error: String,
+        restore_dir: String,
+    },
+    /// Background update check finished (manifest signature verified).
+    UpdateCheckDone(Result<UpdateCheckResult, String>),
+    /// Update asset download progress.
+    UpdateProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    /// Update asset downloaded and signature-verified.
+    UpdateDownloaded(Result<(UpdateCheckResult, VerifiedDownload), String>),
+    /// Verified update applied in place (or MSI installer launched).
+    UpdateApplied(Result<ApplyOutcome, String>),
+}
+
+/// Auto-update workflow state shown in Settings → About and updated from worker messages.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+pub(crate) enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available(UpdateCheckResult),
+    Downloading {
+        version: String,
+        asset_name: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Verifying {
+        version: String,
+    },
+    Applying {
+        version: String,
+    },
+    Installed {
+        version: String,
+        message: String,
+        restart_ready: bool,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl UpdatePhase {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            UpdatePhase::Checking
+                | UpdatePhase::Downloading { .. }
+                | UpdatePhase::Verifying { .. }
+                | UpdatePhase::Applying { .. }
+        )
+    }
+}
+
+/// Where an entry write-back originated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditSaveOrigin {
+    Builtin,
+    External,
+}
+
+/// Watched external-editor session bound to an open editor modal.
+pub(crate) struct ExternalEditorSession {
+    pub(crate) session_id: u64,
+    /// Temp file handed to the external editor (polled for user saves).
+    pub(crate) temp_path: PathBuf,
+    /// Private temp directory cleaned up when the session ends.
+    pub(crate) temp_dir: PathBuf,
+    /// Cancels the background file watcher thread.
+    pub(crate) cancel: CancelToken,
+    /// Human-readable status line (launch / auto write-back result).
+    pub(crate) status: String,
+    pub(crate) status_is_error: bool,
+    pub(crate) write_in_flight: bool,
+    /// Latest bytes observed by the watcher while a write was already in flight.
+    pub(crate) pending_bytes: Option<Vec<u8>>,
+}
+
+/// One write-back of a single entry into an archive. All jobs run one at a time
+/// through `HyperZipApp::write_back_queue` so concurrent auto-saves can never
+/// rewrite the same archive simultaneously.
+pub(crate) struct WriteBackJob {
+    pub(crate) archive: PathBuf,
+    pub(crate) entry_path: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) origin: EditSaveOrigin,
+    pub(crate) session_id: Option<u64>,
+}
+
+/// An Office / CSV entry opened with a third-party application on a private temp
+/// copy. The watcher thread keeps that copy in sync with the archive: whenever
+/// the app saves the file, the new bytes are recompressed back into the archive.
+pub(crate) struct ExternalDocSession {
+    pub(crate) session_id: u64,
+    pub(crate) archive: PathBuf,
+    pub(crate) entry_path: String,
+    /// Temp copy handed to the third-party app (watched for saves).
+    pub(crate) temp_path: PathBuf,
+    /// Private temp directory cleaned up when the session ends.
+    pub(crate) temp_dir: PathBuf,
+    /// Cancels the background watcher thread.
+    pub(crate) cancel: CancelToken,
+    /// True once the third-party app launched successfully.
+    pub(crate) launched: bool,
+    /// False for read-only archive formats (view-only temp copy, no write-back).
+    pub(crate) writable: bool,
+    pub(crate) write_in_flight: bool,
+    /// Latest bytes observed by the watcher while a write was already in flight.
+    pub(crate) pending_bytes: Option<Vec<u8>>,
+    /// Bytes of the write-back currently queued / running for this session.
+    pub(crate) flushing: Option<Vec<u8>>,
+    /// Bytes most recently written back into the archive successfully.
+    pub(crate) last_forwarded: Option<Vec<u8>>,
+    /// Fingerprint of the bytes originally extracted into the temp copy, so
+    /// stopping an untouched session does not rewrite the archive needlessly.
+    pub(crate) initial_hash: u64,
+}
+
+/// Built-in text/config editor state for one archive entry (with optional external-editor session).
+pub(crate) struct EditorState {
+    pub(crate) archive: PathBuf,
+    pub(crate) entry_path: String,
+    pub(crate) text: String,
+    pub(crate) original_text: String,
+    /// Truncated (> MAX_EDIT_BYTES) or non-writable archive: editing disabled.
+    pub(crate) read_only: bool,
+    pub(crate) truncated: bool,
+    /// Initial archive read is still in flight.
+    pub(crate) loading: bool,
+    pub(crate) save_in_flight: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) external: Option<ExternalEditorSession>,
+    /// True when the user asked to open straight in the external editor.
+    pub(crate) prefer_external: bool,
+}
+
+impl EditorState {
+    pub(crate) fn is_dirty(&self) -> bool {
+        !self.read_only && !self.loading && self.text != self.original_text
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -308,13 +575,30 @@ pub(crate) enum SettingsTab {
     About,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SortColumn {
     Name,
     Size,
     Packed,
     Ratio,
     Method,
+}
+
+/// How the current archive's entries are presented in the workspace.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ViewMode {
+    List,
+    Grid,
+}
+
+/// Initial view for a newly opened archive tab: comic-book archives (`.cbz` /
+/// `.cbr`) open directly in the thumbnail grid; everything else starts as a list.
+pub(crate) fn initial_view_mode_for_path(path: &Path) -> ViewMode {
+    if is_comic_archive_path(path) {
+        ViewMode::Grid
+    } else {
+        ViewMode::List
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

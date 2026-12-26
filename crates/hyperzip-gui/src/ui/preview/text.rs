@@ -31,7 +31,7 @@ pub(super) fn hex_dump_string(bytes: &[u8], limit: usize) -> String {
     hex_dump
 }
 
-pub(super) fn is_likely_utf8_text(bytes: &[u8]) -> bool {
+pub(crate) fn is_likely_utf8_text(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
@@ -40,7 +40,7 @@ pub(super) fn is_likely_utf8_text(bytes: &[u8]) -> bool {
 }
 
 /// Formats we keep in text view even when their bytes are not clean UTF-8.
-pub(super) fn is_text_preview_ext(path: &str) -> bool {
+pub(crate) fn is_text_preview_ext(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let base = lower.rsplit(['\\', '/']).next().unwrap_or("");
     if base == "dockerfile" || base.starts_with("dockerfile.") {
@@ -54,8 +54,44 @@ pub(super) fn is_text_preview_ext(path: &str) -> bool {
         || hyperzip_core::content_search::TEXT_EXTENSIONS.contains(&ext)
 }
 
+/// True for text / config / code entries that should open in the editor on double-click.
+pub(crate) fn looks_like_editable_text(path: &str) -> bool {
+    if is_text_preview_ext(path) {
+        return true;
+    }
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or("");
+    matches!(
+        base,
+        "readme"
+            | "license"
+            | "licence"
+            | "copying"
+            | "changelog"
+            | "authors"
+            | "notice"
+            | "todo"
+            | "hosts"
+            | "makefile"
+            | "dockerfile"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".env"
+            | ".npmrc"
+            | ".yarnrc"
+            | ".babelrc"
+            | ".eslintrc"
+            | ".prettierrc"
+    ) || base.starts_with("readme.")
+        || base.starts_with("license.")
+        || base.ends_with(".conf")
+        || base.ends_with(".cfg")
+        || base.ends_with(".config")
+}
+
 /// Best-effort decode of text bytes (BOMs, UTF-16 heuristics, lossy UTF-8).
-pub(super) fn decode_best_effort_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_best_effort_text(bytes: &[u8]) -> String {
     let decoded = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(rest).into_owned()
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {

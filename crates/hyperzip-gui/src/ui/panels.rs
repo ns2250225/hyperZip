@@ -59,6 +59,16 @@ impl HyperZipApp {
                         tr(lang, Msg::RiskWarning).replace("{n}", &rep.warning_count.to_string()),
                     );
                 });
+                if let Some(comp) = self.archive_composition.as_ref() {
+                    if comp.total_files > 0 {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(comp.summary_for_lang(lang.code()))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                }
                 theme::settings_divider(ui, pal);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for item in &rep.flagged {
@@ -107,7 +117,7 @@ impl HyperZipApp {
                     .clicked()
                     {
                         if let Some(dest) = rfd::FileDialog::new().pick_folder() {
-                            if let Some(arc) = self.current_path.clone() {
+                            if let Some(arc) = self.active_archive_path() {
                                 let smart = self.config.smart_extract_enabled;
                                 // Filter entries: keep only those not flagged.
                                 let allowed: Vec<String> = self
@@ -200,21 +210,9 @@ impl HyperZipApp {
                         .size(12.5)
                         .color(pal.text_muted),
                 );
-                theme::fluent_slider(
-                    ui,
-                    pal,
-                    &mut dict_f,
-                    1.0..=128.0,
-                    1.0,
-                    ui.available_width().max(160.0),
-                    "",
-                    0,
-                );
-                ui.label(
-                    RichText::new(format!("{} MB", dict_f.round() as u32))
-                        .size(12.0)
-                        .color(pal.text),
-                );
+                let track_w = (ui.available_width() - 56.0).max(160.0);
+                theme::fluent_slider(ui, pal, &mut dict_f, 1.0..=128.0, 1.0, track_w, " MB", 0);
+                self.repack_dict_mb = dict_f.round().clamp(1.0, 128.0) as u32;
             });
             ui.add_space(4.0);
             ui.label(
@@ -259,7 +257,7 @@ impl HyperZipApp {
         let scanning = self.health_scanning;
         let error = self.health_error.clone();
         let busy = self.busy || scanning;
-        let archive_path = self.current_path.clone();
+        let archive_path = self.active_archive_path();
         let has_recovery = report
             .as_ref()
             .map(|r| r.has_recovery_record)

@@ -11,7 +11,24 @@ impl HyperZipApp {
             self.status_is_error = true;
             return;
         }
-        let opts = self.build_compress_options();
+        // Parse the multi-line rules text first so a typo keeps the dialog open with a hint.
+        let rules = match hyperzip_core::strategy::parse_rules(&self.comp_rules) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_message = crate::ui::i18n::tr(
+                    self.config.language,
+                    crate::ui::i18n::Msg::StrategyRulesInvalid,
+                )
+                .replace("{error}", &e);
+                self.status_is_error = true;
+                return;
+            }
+        };
+        let opts = self.build_compress_options_with_rules(rules.clone());
+        if self.config.compress_rules != rules {
+            self.config.compress_rules = rules;
+            let _ = self.config.save();
+        }
 
         if self.comp_save_to_vault && !self.comp_password.is_empty() {
             if let Ok(mut v) = PasswordVault::open_default() {
@@ -26,13 +43,79 @@ impl HyperZipApp {
         }
 
         let out_path = PathBuf::from(self.comp_output.trim());
+        // `.exe` output = self-extracting executable (SFX): locate + read the stub now so
+        // a missing stub is reported while the dialog is still open.
+        let is_sfx = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        let sfx = if is_sfx {
+            let stub_result = match hyperzip_core::locate_sfx_stub(None) {
+                Ok(p) => std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display())),
+                Err(e) => Err(e.to_string()),
+            };
+            match stub_result {
+                Ok(stub_bytes) => {
+                    let opt = |s: &str| {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    };
+                    let spec = hyperzip_core::SfxSpec {
+                        payload_format: hyperzip_core::SfxPayloadFormat::SevenZ,
+                        title: opt(&self.comp_sfx_title),
+                        default_dir: opt(&self.comp_sfx_default_dir),
+                        run_command: opt(&self.comp_sfx_run_cmd),
+                        encrypted: false,
+                        password_hint: opt(&self.comp_sfx_pwd_hint),
+                        language: Some(self.config.language.code().to_string()),
+                        composition: None,
+                        icon: None,
+                        version_info: None,
+                        sign: None,
+                    };
+                    Some((stub_bytes, spec))
+                }
+                Err(e) => {
+                    self.status_message = format!(
+                        "{}: {e}",
+                        crate::ui::i18n::tr(
+                            self.config.language,
+                            crate::ui::i18n::Msg::SfxStubMissing
+                        )
+                    );
+                    self.status_is_error = true;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let inputs = self.comp_inputs.clone();
         self.dialog = ActiveDialog::None;
-        self.run_compress_with(out_path, inputs, opts);
+        self.enqueue(QueueOp::Compress {
+            out_path,
+            inputs,
+            opts,
+            sfx,
+        });
     }
 
     /// Build the [`CompressOptions`] struct from the current dialog field values.
-    pub(super) fn build_compress_options(&self) -> CompressOptions {
+    pub(crate) fn build_compress_options(&self) -> CompressOptions {
+        let rules = hyperzip_core::strategy::parse_rules(&self.comp_rules).unwrap_or_default();
+        self.build_compress_options_with_rules(rules)
+    }
+
+    /// Build [`CompressOptions`] with an already-validated rule list.
+    pub(crate) fn build_compress_options_with_rules(
+        &self,
+        rules: Vec<hyperzip_core::strategy::CompressRule>,
+    ) -> CompressOptions {
         let split_volume_size = if self.comp_split_mb > 0 {
             Some(self.comp_split_mb as u64 * 1024 * 1024)
         } else {
@@ -49,6 +132,13 @@ impl HyperZipApp {
             smart_store: self.comp_smart_store,
             solid_type_cluster: self.comp_solid_cluster,
             zip_mt_zstd: self.comp_zip_mt_parallel,
+            zstd_dict: self.comp_zstd_dict,
+            zstd_dict_max_size: if self.comp_zstd_dict {
+                Some(self.comp_zstd_dict_kb.clamp(16, 110) * 1024)
+            } else {
+                None
+            },
+            tar_hardlink_dedup: self.comp_tar_hardlink,
             exclude_patterns: self
                 .comp_exclude
                 .split([',', ';', '\n'])
@@ -77,33 +167,11 @@ impl HyperZipApp {
             core_mode: self.config.default_core_mode,
             privacy_mode: self.comp_privacy_mode,
             delete_sources_after_compress: self.comp_delete_sources,
+            rules,
         }
     }
 
-    /// Enqueue the current compress dialog configuration as a background queue
-    /// task (instead of starting it immediately).
-    pub(crate) fn enqueue_compress_from_dialog(&mut self) {
-        if self.comp_inputs.is_empty() || self.comp_output.trim().is_empty() {
-            self.status_message = crate::ui::i18n::tr(
-                self.config.language,
-                crate::ui::i18n::Msg::SelectInputOutput,
-            )
-            .to_string();
-            self.status_is_error = true;
-            return;
-        }
-        let opts = self.build_compress_options();
-        let out_path = PathBuf::from(self.comp_output.trim());
-        let inputs = self.comp_inputs.clone();
-        self.dialog = ActiveDialog::None;
-        self.enqueue(QueueOp::Compress {
-            out_path,
-            inputs,
-            opts,
-        });
-        self.queue_panel_open = true;
-    }
-
+    #[allow(dead_code)]
     pub(crate) fn run_compress_with(
         &mut self,
         out_path: PathBuf,
@@ -154,6 +222,7 @@ impl HyperZipApp {
     }
 
     /// Batch-compress each input file/folder into its own separate archive next to the input.
+    #[allow(dead_code)]
     pub(crate) fn run_compress_each_with(
         &mut self,
         inputs: Vec<PathBuf>,
@@ -200,6 +269,7 @@ impl HyperZipApp {
     }
 
     /// Concurrently extract multiple archives into independent same-named subfolders.
+    #[allow(dead_code)]
     pub(crate) fn run_extract_each_with(
         &mut self,
         archives: Vec<PathBuf>,
@@ -407,6 +477,15 @@ impl HyperZipApp {
         target_format: hyperzip_core::ArchiveFormat,
         extra_inputs: Vec<PathBuf>,
     ) {
+        if self.in_nested_archive() {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::DropTargetReadOnly,
+            )
+            .to_string();
+            self.status_is_error = true;
+            return;
+        }
         let Some(archive_path) = self.current_path.clone() else {
             return;
         };
@@ -528,7 +607,7 @@ impl HyperZipApp {
         });
     }
 
-    pub(super) fn par2_matches_current(&self, par2_path: &Path) -> bool {
+    pub(crate) fn par2_matches_current(&self, par2_path: &Path) -> bool {
         let Some(cur) = self.current_path.as_ref() else {
             return false;
         };

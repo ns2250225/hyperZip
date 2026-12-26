@@ -5,9 +5,44 @@ impl HyperZipApp {
         self.open_archive_restoring(path, None);
     }
 
-    /// Open `path` and, once loaded, navigate back into `restore_dir` when it is
+    /// Open `path` in a tab and, once loaded, navigate back into `restore_dir` when it is
     /// still present (used to keep the current folder after an in-archive modify).
     pub(crate) fn open_archive_restoring(&mut self, path: PathBuf, restore_dir: Option<String>) {
+        // Reuse existing tab if this archive is already open (unless explicitly reloading).
+        if let Some(existing_idx) = self.find_tab_by_path(&path) {
+            self.switch_to_tab(existing_idx);
+            if restore_dir.is_none() {
+                return;
+            }
+            self.dir_restore = restore_dir;
+        } else {
+            self.save_active_tab_state();
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let mut tab = ArchiveTab::new(id, path.clone(), self.encoding);
+            tab.dir_restore = restore_dir.clone();
+            let initial_view = initial_view_mode_for_path(&path);
+            tab.view_mode = initial_view;
+            self.tabs.push(tab);
+            let idx = self.tabs.len() - 1;
+            self.active_tab = Some(idx);
+            self.view_mode = initial_view;
+            self.dir_restore = restore_dir;
+            self.entries = Arc::new(Vec::new());
+            self.entry_name_lower = Arc::new(Vec::new());
+            self.filtered_indices.clear();
+            self.selected_indices.clear();
+            self.last_selected_row = None;
+            self.drag_select.active = false;
+            self.archive_info = None;
+            self.close_preview();
+        }
+
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+
+        self.reset_nested_navigation();
         self.health_cancel.cancel();
         self.health_scanning = false;
         self.health_stopped = false;
@@ -15,8 +50,8 @@ impl HyperZipApp {
         self.health_report = None;
         self.health_error = None;
         self.current_dir.clear();
-        self.dir_restore = restore_dir;
         self.risk_report = None;
+        self.archive_composition = None;
         self.risk_panel_open = false;
         self.show_search_opts = false;
         self.current_path = Some(path.clone());
@@ -25,6 +60,11 @@ impl HyperZipApp {
         self.config.record_recent(&path);
         let _ = self.config.save();
 
+        if let Some(idx) = self.active_tab {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.loading = true;
+            }
+        }
         self.busy = true;
         self.busy_label =
             crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyOpening)
@@ -51,6 +91,7 @@ impl HyperZipApp {
                     let name_lower = Arc::new(build_name_lower(&entries));
                     let risk_report = build_risk_report(&entries);
                     let _ = tx.send(WorkerMsg::ArchiveLoaded {
+                        tab_id,
                         info,
                         entries,
                         name_lower,
@@ -58,7 +99,10 @@ impl HyperZipApp {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(WorkerMsg::Error(e.to_string()));
+                    let _ = tx.send(WorkerMsg::ArchiveLoadError {
+                        tab_id,
+                        error: e.to_string(),
+                    });
                 }
             }
         });

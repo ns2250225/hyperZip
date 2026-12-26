@@ -28,7 +28,7 @@ impl HyperZipApp {
     }
 
     pub(super) fn spawn_health_scan(&mut self, full: bool) {
-        let Some(archive_path) = self.current_path.clone() else {
+        let Some(archive_path) = self.active_archive_path() else {
             return;
         };
         self.health_cancel.cancel();
@@ -40,6 +40,8 @@ impl HyperZipApp {
         self.health_progress = None;
         self.health_scanning = true;
         self.health_cancel = CancelToken::new();
+        self.health_cancel
+            .init_core_mode(self.config.default_core_mode);
 
         let tx = self.tx.clone();
         let cancel = self.health_cancel.clone();
@@ -67,7 +69,7 @@ impl HyperZipApp {
                 });
             });
         std::thread::spawn(move || {
-            match hyperzip_core::health::scan_archive_health(
+            match hyperzip_core::health::scan_archive_health_cached(
                 &archive_path,
                 pwd.as_deref(),
                 use_vault,
@@ -93,34 +95,23 @@ impl HyperZipApp {
         if path.as_os_str().is_empty() {
             return;
         }
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyPar2Create)
-                .replace("{path}", &path.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
-        std::thread::spawn(move || {
-            let opts = par2::Par2CreateOptions {
-                redundancy_percent: pct,
-                ..Default::default()
-            };
-            match par2::create_par2(
-                std::slice::from_ref(&path),
-                &par2::default_par2_path(&path),
-                &opts,
-                &cancel,
-                None,
-            ) {
-                Ok(rep) => {
-                    let _ = tx.send(WorkerMsg::Par2CreateDone(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::Error(e.to_string()));
-                }
-            }
-        });
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if self.enqueue(QueueOp::Par2Create {
+            path,
+            redundancy_percent: pct,
+            gpu_preference: self.config.gpu_adapter.clone(),
+        }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
+        self.rec_status = self.status_message.clone();
     }
 
     pub(crate) fn run_par2_verify(&mut self, path: PathBuf) {
@@ -128,21 +119,19 @@ impl HyperZipApp {
             return;
         }
         let par2_path = par2::default_par2_path(&path);
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyPar2Verify)
-                .replace("{path}", &par2_path.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
-        let tx = self.tx.clone();
-        std::thread::spawn(move || match par2::verify_par2(&par2_path) {
-            Ok(rep) => {
-                let _ = tx.send(WorkerMsg::Par2VerifyDone(rep));
-            }
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::Error(e.to_string()));
-            }
-        });
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if self.enqueue(QueueOp::Par2Verify { path, par2_path }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
+        self.rec_status = self.status_message.clone();
     }
 
     pub(crate) fn run_par2_repair(&mut self, path: PathBuf) {
@@ -150,35 +139,30 @@ impl HyperZipApp {
             return;
         }
         let par2_path = par2::default_par2_path(&path);
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyPar2Repair)
-                .replace("{path}", &path.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
-        std::thread::spawn(
-            move || match par2::repair_par2(&par2_path, None, &cancel, None) {
-                Ok(rep) => {
-                    let _ = tx.send(WorkerMsg::Par2RepairDone(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::Error(e.to_string()));
-                }
-            },
-        );
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if self.enqueue(QueueOp::Par2Repair {
+            path,
+            par2_path,
+            gpu_preference: self.config.gpu_adapter.clone(),
+        }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
+        self.rec_status = self.status_message.clone();
     }
 
     pub(crate) fn run_salvage_repair(&mut self, archive: PathBuf, output_dir: PathBuf) {
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusySalvage)
-                .replace("{path}", &archive.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
+        let name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| archive.display().to_string());
         let opts = ExtractOptions {
             password: if self.session_password.is_empty() {
                 None
@@ -191,16 +175,19 @@ impl HyperZipApp {
             core_mode: self.config.default_core_mode,
             ..Default::default()
         };
-        std::thread::spawn(move || {
-            match HyperEngine::repair(&archive, &output_dir, &opts, &cancel) {
-                Ok(rep) => {
-                    let _ = tx.send(WorkerMsg::RepairDone(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::Error(e.to_string()));
-                }
-            }
-        });
+        if self.enqueue(QueueOp::SalvageRepair {
+            archive,
+            output_dir,
+            opts,
+        }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
+        self.rec_status = self.status_message.clone();
     }
 
     /// Build [`DiffOptions`] honouring the per-archive password fields; empty fields
@@ -233,26 +220,27 @@ impl HyperZipApp {
                     .to_string();
             return;
         }
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyDiff).to_string();
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Indeterminate);
         self.diff_report = None;
         self.diff_status =
             crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::DiffBusy).to_string();
-        let tx = self.tx.clone();
         let opts = self.build_diff_options(true);
-        std::thread::spawn(move || {
-            match hyperzip_core::diff_archives(Path::new(&base), Path::new(&target), &opts) {
-                Ok(rep) => {
-                    let _ = tx.send(WorkerMsg::DiffDone(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::DiffFailed(e.to_string()));
-                }
-            }
-        });
+        let target_path = PathBuf::from(&target);
+        let name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.clone());
+        if self.enqueue(QueueOp::Diff {
+            base: PathBuf::from(base),
+            target: target_path,
+            opts,
+        }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
     }
 
     pub(crate) fn run_build_patch(&mut self, out_path: PathBuf) {
@@ -264,43 +252,31 @@ impl HyperZipApp {
                     .to_string();
             return;
         }
-        self.busy = true;
-        self.busy_label =
-            crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::BusyBuildPatch)
-                .replace("{out}", &out_path.display().to_string());
-        self.cancel_token = CancelToken::new();
-        self.taskbar.set_state(TaskbarState::Normal);
         self.diff_status =
             crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::PatchBuilding)
                 .to_string();
-        let tx = self.tx.clone();
-        let cancel = self.cancel_token.clone();
         let diff_opts = self.build_diff_options(false);
         let compress_opts = CompressOptions {
             core_mode: self.config.default_core_mode,
             ..Default::default()
         };
-        let tx_prog = tx.clone();
-        let cb: ProgressCallback = Arc::new(move |ev: ProgressEvent| {
-            let _ = tx_prog.send(WorkerMsg::Progress(ev));
-        });
-        std::thread::spawn(move || {
-            match hyperzip_core::build_incremental_patch(
-                Path::new(&base),
-                Path::new(&target),
-                &out_path,
-                &diff_opts,
-                &compress_opts,
-                &cancel,
-                Some(&cb),
-            ) {
-                Ok(rep) => {
-                    let _ = tx.send(WorkerMsg::PatchDone(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::DiffFailed(e.to_string()));
-                }
-            }
-        });
+        let name = out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| out_path.display().to_string());
+        if self.enqueue(QueueOp::BuildPatch {
+            base: PathBuf::from(base),
+            target: PathBuf::from(target),
+            out_path,
+            diff_opts,
+            compress_opts,
+        }) {
+            self.status_message = crate::ui::i18n::tr(
+                self.config.language,
+                crate::ui::i18n::Msg::QueuePar2Enqueued,
+            )
+            .replace("{name}", &name);
+            self.status_is_error = false;
+        }
     }
 }

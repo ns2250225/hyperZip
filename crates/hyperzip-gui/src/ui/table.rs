@@ -214,6 +214,7 @@ impl HyperZipApp {
         let mut risk_confirm_req: Option<(usize, hyperzip_core::FileRiskReport)> = None;
         let mut sort_toggle: Option<SortColumn> = None;
         let mut dir_nav_req: Option<String> = None;
+        let mut nested_nav_req: Option<usize> = None;
         let mut drag_out_req = false;
         let mut drag_select_start: Option<bool> = None;
         let mut ctx_copy_req = false;
@@ -222,6 +223,9 @@ impl HyperZipApp {
         let mut ctx_reveal_req = false;
         let mut ctx_rename_req = false;
         let mut ctx_move_req = false;
+        let mut edit_req: Option<usize> = None;
+        let mut ext_open_req: Option<usize> = None;
+        let mut ext_stop_req: Option<usize> = None;
         let mut bg_clicked = false;
         let mut bg_drag_started = false;
         let mut first_row_geom: Option<(usize, f32)> = None;
@@ -546,11 +550,25 @@ impl HyperZipApp {
                                 .all(|&i| self.entries.get(i).is_some_and(|e| !e.is_dir));
                         let has_selection = !self.selected_indices.is_empty();
                         let can_edit = has_selection && !self.busy;
-                        let writable = self
-                            .archive_info
-                            .as_ref()
-                            .is_some_and(|info| info.format.is_writable());
+                        let nested_browsing = self.in_nested_archive();
+                        let writable = !nested_browsing
+                            && self
+                                .archive_info
+                                .as_ref()
+                                .is_some_and(|info| info.format.is_writable());
+                        let editor_writable = !nested_browsing
+                            && self
+                                .archive_info
+                                .as_ref()
+                                .is_some_and(|info| format_supports_entry_edit(info.format));
                         let has_archive = self.current_path.is_some();
+                        let external_entry = is_external_app_entry(&entry.path);
+                        let nested_archive_entry = is_nested_archive_entry(&entry.path);
+                        let ext_session_active = self
+                            .current_path
+                            .as_deref()
+                            .map(|arc| self.active_external_doc_session(arc, &entry.path).is_some())
+                            .unwrap_or(false);
                         resp.context_menu(|ui| {
                             ui.set_min_width(210.0);
                             if ui
@@ -562,6 +580,50 @@ impl HyperZipApp {
                             {
                                 preview_req = Some(entry_idx);
                                 ui.close_menu();
+                            }
+                            if nested_archive_entry
+                                && ui
+                                    .add_enabled(
+                                        single_file_selected && can_edit,
+                                        egui::Button::new(tr(lang, Msg::CtxEnterNestedArchive)),
+                                    )
+                                    .clicked()
+                            {
+                                nested_nav_req = Some(entry_idx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    single_file_selected && can_edit && editor_writable,
+                                    egui::Button::new(tr(lang, Msg::CtxEditEntry)),
+                                )
+                                .clicked()
+                            {
+                                edit_req = Some(entry_idx);
+                                ui.close_menu();
+                            }
+                            if external_entry {
+                                if ext_session_active {
+                                    if ui
+                                        .add_enabled(
+                                            single_file_selected && can_edit,
+                                            egui::Button::new(tr(lang, Msg::CtxStopExternalApp)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ext_stop_req = Some(entry_idx);
+                                        ui.close_menu();
+                                    }
+                                } else if ui
+                                    .add_enabled(
+                                        single_file_selected && can_edit,
+                                        egui::Button::new(tr(lang, Msg::CtxOpenExternalApp)),
+                                    )
+                                    .clicked()
+                                {
+                                    ext_open_req = Some(entry_idx);
+                                    ui.close_menu();
+                                }
                             }
                             if ui
                                 .add_enabled(
@@ -690,6 +752,16 @@ impl HyperZipApp {
                                     entry_idx,
                                     hyperzip_core::inspect_entry_risk(&entry.path),
                                 ));
+                            } else if nested_archive_entry {
+                                // Nested archive: drill into it like a folder.
+                                nested_nav_req = Some(entry_idx);
+                            } else if editor_writable
+                                && crate::ui::preview::is_editable_text_entry(&entry.path)
+                            {
+                                edit_req = Some(entry_idx);
+                            } else if is_external_app_entry(&entry.path) {
+                                // Office / CSV: preview & edit via the associated third-party app.
+                                ext_open_req = Some(entry_idx);
                             } else {
                                 preview_req = Some(entry_idx);
                             }
@@ -776,11 +848,36 @@ impl HyperZipApp {
         if let Some(dir) = dir_nav_req {
             self.navigate_to_dir(&dir);
         }
+        if let Some(idx) = nested_nav_req {
+            self.enter_nested_archive(idx);
+        }
         if drag_out_req && !self.drag_out_guard {
             self.trigger_virtual_drag_out();
         }
         if let Some(req) = risk_confirm_req {
             self.pending_risk_entry = Some(req);
+        }
+        if let Some(idx) = edit_req {
+            let prefer_external =
+                self.config.edit_open_mode == hyperzip_core::config::EditOpenMode::External;
+            self.open_editor_for_entry(ctx, idx, prefer_external);
+        }
+        if let Some(idx) = ext_open_req {
+            if !self.busy {
+                self.open_entry_in_external_app(ctx, idx);
+            }
+        }
+        if let Some(idx) = ext_stop_req {
+            if let (Some(arc), Some(entry)) =
+                (self.current_path.clone(), self.entries.get(idx).cloned())
+            {
+                if let Some(sid) = self
+                    .active_external_doc_session(&arc, &entry.path)
+                    .map(|s| s.session_id)
+                {
+                    self.stop_external_doc_session(sid);
+                }
+            }
         }
         if let Some(idx) = preview_req {
             self.preview_entry(ctx, idx);

@@ -323,6 +323,7 @@ enum PreviewAction {
     Close,
     Prev,
     Next,
+    Edit,
 }
 
 impl HyperZipApp {
@@ -471,8 +472,28 @@ impl HyperZipApp {
 
         let preview_ref = self.preview_content.as_ref();
         let loading = self.preview_loading;
+        let loading_started = self.preview_loading_started;
+        let entry_size = self
+            .preview_entry_idx
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.size);
         let mut action: Option<PreviewAction> = None;
         let mut selected_mode: Option<PreviewMode> = None;
+        let edit_entry_idx = self.preview_entry_idx.filter(|&i| {
+            self.entries
+                .get(i)
+                .is_some_and(|e| !e.is_dir && crate::ui::preview::is_editable_text_entry(&e.path))
+        });
+        let edit_preview_enabled = edit_entry_idx.is_some()
+            && !self.preview_loading
+            && preview_ref.is_some()
+            && !self.in_nested_archive()
+            && self
+                .archive_info
+                .as_ref()
+                .is_some_and(|info| crate::app::format_supports_entry_edit(info.format));
+        let edit_prefer_external =
+            self.config.edit_open_mode == hyperzip_core::config::EditOpenMode::External;
 
         theme::modal_shell(ctx, "hz_preview_modal", &pal, content_w, |ui| {
             ui.set_width(content_w);
@@ -488,6 +509,12 @@ impl HyperZipApp {
                     }
                     if theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::PreviewPrev))).clicked() {
                         action = Some(PreviewAction::Prev);
+                    }
+                    if edit_preview_enabled
+                        && theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::CtxEditEntry)))
+                            .clicked()
+                    {
+                        action = Some(PreviewAction::Edit);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
@@ -545,18 +572,93 @@ impl HyperZipApp {
                         inner_w,
                         inner_min_h,
                     );
+                } else if loading {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(inner_w, inner_min_h), Sense::hover());
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                    );
+                    let block_h = 56.0_f32;
+                    let top_pad = ((inner_min_h - block_h) * 0.5).max(0.0);
+                    child.add_space(top_pad);
+                    child.add(
+                        Label::new(
+                            RichText::new(tr(lang, Msg::PreviewLoading))
+                                .size(13.0)
+                                .color(pal.text),
+                        )
+                        .wrap(),
+                    );
+                    child.add_space(10.0);
+
+                    let bar_w = 280.0_f32.min((inner_w - 32.0).max(80.0));
+                    let bar_h = 6.0_f32;
+                    let (bar_rect, _) =
+                        child.allocate_exact_size(egui::vec2(bar_w, bar_h), Sense::hover());
+                    let painter = child.painter();
+                    let radius = CornerRadius::same(3);
+                    painter.rect_filled(
+                        bar_rect,
+                        radius,
+                        if pal.dark {
+                            Color32::from_white_alpha(26)
+                        } else {
+                            Color32::from_black_alpha(22)
+                        },
+                    );
+                    let elapsed = loading_started
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    let period = 1.35_f32;
+                    let phase = (elapsed / period).fract();
+                    let thumb_frac = 0.32_f32;
+                    let travel = 1.0 + thumb_frac;
+                    let raw_left = phase * travel - thumb_frac;
+                    let left = (bar_rect.left() + raw_left.max(0.0) * bar_w).min(bar_rect.right());
+                    let right = (bar_rect.left() + (raw_left + thumb_frac).min(1.0) * bar_w)
+                        .max(bar_rect.left());
+                    if right > left {
+                        let thumb = egui::Rect::from_min_max(
+                            egui::pos2(left, bar_rect.top()),
+                            egui::pos2(right, bar_rect.bottom()),
+                        );
+                        painter.rect_filled(thumb, radius, pal.accent);
+                    }
+                    ctx.request_repaint();
+
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if let Some(sz) = entry_size {
+                        if sz > 0 {
+                            meta_parts.push(crate::app::fmt_bytes(sz));
+                        }
+                    }
+                    if elapsed >= 0.4 {
+                        meta_parts.push(format!("{elapsed:.1}s"));
+                    }
+                    if !meta_parts.is_empty() {
+                        child.add_space(8.0);
+                        child.add(Label::new(
+                            RichText::new(meta_parts.join(" · "))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        ));
+                    }
                 } else {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(inner_w, inner_min_h), Sense::hover());
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
                         egui::Layout::centered_and_justified(egui::Direction::TopDown),
                     ));
-                    let text = if loading {
-                        tr(lang, Msg::PreviewLoading)
-                    } else {
-                        tr(lang, Msg::PreviewTitle)
-                    };
-                    child.add(Label::new(RichText::new(text).size(13.0).color(pal.text)).wrap());
+                    child.add(
+                        Label::new(
+                            RichText::new(tr(lang, Msg::PreviewTitle))
+                                .size(13.0)
+                                .color(pal.text),
+                        )
+                        .wrap(),
+                    );
                 }
             });
 
@@ -577,6 +679,12 @@ impl HyperZipApp {
             Some(PreviewAction::Close) => self.close_preview(),
             Some(PreviewAction::Prev) => self.preview_adjacent_entry(ctx, -1),
             Some(PreviewAction::Next) => self.preview_adjacent_entry(ctx, 1),
+            Some(PreviewAction::Edit) => {
+                if let Some(idx) = edit_entry_idx {
+                    self.close_preview();
+                    self.open_editor_for_entry(ctx, idx, edit_prefer_external);
+                }
+            }
             None => {
                 if let Some(mode) = selected_mode {
                     self.preview_mode = Some(mode);
