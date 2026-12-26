@@ -46,7 +46,18 @@ jobs:
           key: portable
       - name: Build GUI & CLI & Shell DLL (fat-LTO + static CRT)
         shell: pwsh
+        env:
+          # Compile-time pinned update public keys (empty = no built-in pin).
+          HYPERZIP_UPDATE_ED25519_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_ED25519_PUBKEY }}
+          HYPERZIP_UPDATE_SM2_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_SM2_PUBKEY }}
         run: cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+      - name: Build SFX stub (minimal engine: ZIP + 7z only)
+        shell: pwsh
+        # Built on its own so `hyperzip-core` is compiled with the minimal feature
+        # set (no MSI/NSIS/Inno, no TAR family, no disk images, no D3D12 PAR2,
+        # no signing/updater). Building it together with the GUI/CLI would
+        # re-unify the feature set and bloat the stub again.
+        run: cargo build --release -p hyperzip-sfx-stub
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -54,6 +65,7 @@ jobs:
           Copy-Item target\release\hyperzip.exe dist\portable\HyperZip.exe
           Copy-Item target\release\hzip.exe dist\portable\hzip.exe
           Copy-Item target\release\hyperzip_shell.dll dist\portable\hyperzip_shell.dll
+          Copy-Item target\release\hyperzip-sfx-stub.exe dist\portable\hyperzip-sfx-stub.exe
           Copy-Item LICENSE dist\portable\LICENSE
           Copy-Item THIRD_PARTY_NOTICES.md dist\portable\THIRD_PARTY_NOTICES.md
           New-Item -ItemType File -Force dist\portable\portable.flag | Out-Null
@@ -61,12 +73,122 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: hyperzip
-          path: dist/HyperZip-win-x64.zip
+          path: |
+            dist/HyperZip-win-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperzip-cli
+          path: |
+            dist/portable/hzip.exe
+          if-no-files-found: error
+  build-arm64:
+    name: HyperZip (Portable win-arm64)
+    needs: [verify]
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable-arm64
+      - name: Build GUI & CLI & Shell DLL for ARM64
+        shell: pwsh
+        env:
+          HYPERZIP_UPDATE_ED25519_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_ED25519_PUBKEY }}
+          HYPERZIP_UPDATE_SM2_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_SM2_PUBKEY }}
+        run: cargo build --release --target aarch64-pc-windows-msvc -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+      - name: Build SFX stub for ARM64 (minimal engine)
+        shell: pwsh
+        run: cargo build --release --target aarch64-pc-windows-msvc -p hyperzip-sfx-stub
+      - name: Package portable zip (ARM64)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\portable-arm64 | Out-Null
+          Copy-Item target\aarch64-pc-windows-msvc\release\hyperzip.exe dist\portable-arm64\HyperZip.exe
+          Copy-Item target\aarch64-pc-windows-msvc\release\hzip.exe dist\portable-arm64\hzip.exe
+          Copy-Item target\aarch64-pc-windows-msvc\release\hyperzip_shell.dll dist\portable-arm64\hyperzip_shell.dll
+          Copy-Item target\aarch64-pc-windows-msvc\release\hyperzip-sfx-stub.exe dist\portable-arm64\hyperzip-sfx-stub.exe
+          Copy-Item LICENSE dist\portable-arm64\LICENSE
+          Copy-Item THIRD_PARTY_NOTICES.md dist\portable-arm64\THIRD_PARTY_NOTICES.md
+          New-Item -ItemType File -Force dist\portable-arm64\portable.flag | Out-Null
+          Compress-Archive -Path dist\portable-arm64\* -DestinationPath dist\HyperZip-win-arm64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperzip-arm64
+          path: |
+            dist/HyperZip-win-arm64.zip
+          if-no-files-found: error
+
+  manifest:
+    name: Sign assets & generate update.json
+    needs: [build, build-arm64]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: hyperzip
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: hyperzip-arm64
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: tools
+          pattern: hyperzip-cli
+          merge-multiple: true
+      - name: Generate signed update manifest
+        shell: pwsh
+        env:
+          HYPERZIP_UPDATE_ED25519_SK: ${{ secrets.HYPERZIP_UPDATE_ED25519_SK }}
+          HYPERZIP_UPDATE_SM2_SK: ${{ secrets.HYPERZIP_UPDATE_SM2_SK }}
+          HYPERZIP_UPDATE_SM2_DIST_ID: ${{ secrets.HYPERZIP_UPDATE_SM2_DIST_ID }}
+        run: |
+          $TAG = "${{ github.event.inputs.tag || github.ref_name }}"
+          $VER = $TAG.TrimStart('v')
+          $NOTES = "HyperZip $TAG"
+          if (Test-Path CHANGELOG.md) {
+            $lines = Get-Content CHANGELOG.md
+            $capture = $false
+            $buf = @()
+            foreach ($ln in $lines) {
+              if ($ln -match "^## \[$([regex]::Escape($VER))\]") { $capture = $true; continue }
+              if ($capture -and $ln -match '^## \[') { break }
+              if ($capture) { $buf += $ln }
+            }
+            if ($buf.Count -gt 0) { $NOTES = ($buf -join "`n").Trim() }
+          }
+          $BASE = "https://github.com/${{ github.repository }}/releases/download/$TAG"
+          $assetArgs = @()
+          $assetArgs += @('--asset', 'dist/HyperZip-win-x64.zip', '--asset-kind', 'portable-zip')
+          if (Test-Path dist\HyperZip-win-arm64.zip) {
+            $assetArgs += @('--asset', 'dist/HyperZip-win-arm64.zip', '--asset-kind', 'portable-zip')
+          }
+          & tools\hzip.exe update-manifest `
+            --version $VER `
+            --notes $NOTES `
+            --channel stable `
+            --base-url $BASE `
+            --output dist\update.json `
+            @assetArgs
+          if ($LASTEXITCODE -ne 0) { throw "update-manifest failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperzip-manifest
+          path: |
+            dist/update.json
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [manifest]
     if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -77,6 +199,16 @@ jobs:
         with:
           path: dist
           pattern: hyperzip
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: hyperzip-arm64
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: hyperzip-manifest
           merge-multiple: true
       - name: Generate release notes from CHANGELOG.md
         shell: bash
