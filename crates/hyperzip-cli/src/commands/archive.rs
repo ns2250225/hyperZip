@@ -36,6 +36,10 @@ pub(crate) fn compress(
     gitignore: bool,
     template: Option<String>,
     no_zip_parallel: bool,
+    zstd_dict: bool,
+    zstd_dict_size_kb: Option<u32>,
+    tar_hardlink_dedup: bool,
+    rule: Vec<String>,
     threads: Option<usize>,
     core_mode: CoreMode,
     json_mode: bool,
@@ -45,6 +49,14 @@ pub(crate) fn compress(
         Some(ref s) => Some(VolumePreset::parse_size_str(s)?),
         None => None,
     };
+    let zstd_dict_max_size = zstd_dict_size_kb.map(|kb| kb.clamp(16, 110) * 1024);
+    let cli_rules: Vec<hyperzip_core::strategy::CompressRule> = rule
+        .iter()
+        .map(|r| {
+            hyperzip_core::strategy::CompressRule::parse(r)
+                .map_err(|e| anyhow::anyhow!("invalid --rule '{r}': {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut opts = CompressOptions {
         format: None,
         preset: preset.into(),
@@ -66,13 +78,53 @@ pub(crate) fn compress(
         exclude_patterns: exclude.clone(),
         respect_gitignore: gitignore,
         zip_mt_zstd: !no_zip_parallel,
+        zstd_dict,
+        zstd_dict_max_size,
+        tar_hardlink_dedup,
+        rules: cli_rules.clone(),
     };
+    if zstd_dict {
+        if let Some(fmt) = ArchiveFormat::from_path_extension(&archive) {
+            if !matches!(fmt, ArchiveFormat::TarZst | ArchiveFormat::Zst) {
+                eprintln!(
+                    "note: --zstd-dict only applies to .tar.zst / .zst streams (ignored for {})",
+                    fmt.display_name()
+                );
+            }
+        }
+    }
+    if tar_hardlink_dedup {
+        if let Some(fmt) = ArchiveFormat::from_path_extension(&archive) {
+            if !matches!(
+                fmt,
+                ArchiveFormat::Tar
+                    | ArchiveFormat::TarGz
+                    | ArchiveFormat::TarZst
+                    | ArchiveFormat::TarXz
+                    | ArchiveFormat::TarBz2
+                    | ArchiveFormat::TarBr
+                    | ArchiveFormat::TarLz4
+            ) {
+                eprintln!(
+                    "note: --tar-hardlink-dedup only applies to .tar / .tar.* archives (ignored for {})",
+                    fmt.display_name()
+                );
+            }
+        }
+    }
     if let Some(ref tpl_name) = template {
         let cfg = HyperConfig::load();
         let tpl = cfg
             .find_template(tpl_name)
             .with_context(|| format!("Compression template not found: {tpl_name}"))?;
         tpl.apply_to_options(&mut opts);
+        // Template rules form the base; explicit --rule flags come after and win
+        // (last matching rule takes effect).
+        opts.rules.extend(cli_rules);
+        if zstd_dict {
+            opts.zstd_dict = true;
+            opts.zstd_dict_max_size = zstd_dict_max_size;
+        }
         opts.format = None; // Keep archive extension driving format unless overridden
         for pat in &exclude {
             if !opts.exclude_patterns.contains(pat) {
@@ -88,6 +140,16 @@ pub(crate) fn compress(
     }
 
     let use_vault = resolve_vault_auto_try(true)?;
+    if !opts.rules.is_empty() {
+        if let Some(fmt) = ArchiveFormat::from_path_extension(&archive) {
+            if !matches!(fmt, ArchiveFormat::Zip | ArchiveFormat::SevenZ) {
+                eprintln!(
+                    "note: --rule mixed strategies only apply to .zip / .7z archives (ignored for {})",
+                    fmt.display_name()
+                );
+            }
+        }
+    }
     if update && archive.exists() {
         HyperEngine::modify(
             &archive,
@@ -165,6 +227,12 @@ pub(crate) fn extract(
     block_rtlo: bool,
     no_block_rtlo: bool,
     no_defender: bool,
+    msi_features: Vec<String>,
+    msi_exclude_features: Vec<String>,
+    msi_no_feature_children: bool,
+    msi_patch: Option<PathBuf>,
+    msi_transforms: Vec<PathBuf>,
+    msi_base: Option<PathBuf>,
     threads: Option<usize>,
     core_mode: CoreMode,
     json_mode: bool,
@@ -207,6 +275,46 @@ pub(crate) fn extract(
     if no_defender {
         opts.security.skip_defender_protection = true;
         eprintln!("--no-defender: skipping Windows Defender (MpCmdRun.exe) custom scan");
+    }
+    if !msi_features.is_empty() || !msi_exclude_features.is_empty() {
+        let filter = hyperzip_core::types::MsiFeatureFilter {
+            include: msi_features.clone(),
+            exclude: msi_exclude_features.clone(),
+            include_children: !msi_no_feature_children,
+            exclude_children: !msi_no_feature_children,
+        };
+        if !filter.include.is_empty() {
+            eprintln!(
+                "MSI Feature filter: including {} feature(s){}",
+                filter.include.len(),
+                if filter.include_children {
+                    " (+ children)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if !filter.exclude.is_empty() {
+            eprintln!(
+                "MSI Feature filter: excluding {} feature(s){}",
+                filter.exclude.len(),
+                if filter.exclude_children {
+                    " (+ children)"
+                } else {
+                    ""
+                }
+            );
+        }
+        opts.msi_features = Some(filter);
+    }
+    if let Some(p) = &msi_patch {
+        opts.msi_patch = Some(p.clone());
+    }
+    if !msi_transforms.is_empty() {
+        opts.msi_transforms = msi_transforms.clone();
+    }
+    if let Some(b) = &msi_base {
+        opts.msi_base = Some(b.clone());
     }
     let cb = make_progress_callback(json_mode);
     let report = HyperEngine::extract(&archive, &output, &opts, cancel, Some(&cb))?;

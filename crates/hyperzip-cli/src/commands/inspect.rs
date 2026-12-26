@@ -133,7 +133,7 @@ pub(crate) fn info(json_mode: bool) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "version": "2.0.2",
+                "version": "2.1.0",
                 "simd": simd,
                 "cpu_topology": topo,
                 "portable_mode": portable,

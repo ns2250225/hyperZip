@@ -1,13 +1,18 @@
+mod analyze;
 mod archive;
 mod batch;
 mod diff;
 mod hash;
 mod inspect;
+mod mount;
 mod par2;
+mod sfx;
 mod shell;
+mod sign;
 mod sm2;
 mod split;
 mod template;
+mod update_manifest;
 mod vault;
 
 use anyhow::Result;
@@ -47,6 +52,10 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
             gitignore,
             template,
             no_zip_parallel,
+            zstd_dict,
+            zstd_dict_size_kb,
+            tar_hardlink_dedup,
+            rule,
         } => archive::compress(
             archive,
             inputs,
@@ -69,6 +78,10 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
             gitignore,
             template,
             no_zip_parallel,
+            zstd_dict,
+            zstd_dict_size_kb,
+            tar_hardlink_dedup,
+            rule,
             threads,
             core_mode,
             json_mode,
@@ -93,6 +106,12 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
             block_rtlo,
             no_block_rtlo,
             no_defender,
+            msi_features,
+            msi_exclude_features,
+            msi_no_feature_children,
+            msi_patch,
+            msi_transforms,
+            msi_base,
         } => archive::extract(
             archive,
             output,
@@ -111,6 +130,12 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
             block_rtlo,
             no_block_rtlo,
             no_defender,
+            msi_features,
+            msi_exclude_features,
+            msi_no_feature_children,
+            msi_patch,
+            msi_transforms,
+            msi_base,
             threads,
             core_mode,
             json_mode,
@@ -316,6 +341,88 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
             &cancel,
         )?,
 
+        Commands::Sfx {
+            output,
+            inputs,
+            payload,
+            extract_dir,
+            run,
+            hint,
+            title,
+            lang,
+            stub,
+            password,
+            encrypt_headers,
+            dry_run,
+            preset,
+            codec,
+            level,
+            dict_mb,
+            block_mb,
+            smart_store,
+            solid_cluster,
+            privacy,
+            delete_sources,
+            exclude,
+            gitignore,
+            no_zip_parallel,
+            icon,
+            company,
+            product,
+            description,
+            copyright,
+            file_version,
+            product_version,
+            sign_cert,
+            sign_password,
+            sign_thumbprint,
+            timestamp_url,
+            signtool,
+        } => sfx::create(
+            output,
+            inputs,
+            payload,
+            extract_dir,
+            run,
+            hint,
+            title,
+            lang,
+            stub,
+            password,
+            encrypt_headers,
+            dry_run,
+            preset,
+            codec,
+            level,
+            dict_mb,
+            block_mb,
+            smart_store,
+            solid_cluster,
+            privacy,
+            delete_sources,
+            exclude,
+            gitignore,
+            no_zip_parallel,
+            sfx::SfxPackageMeta {
+                icon,
+                company,
+                product,
+                description,
+                copyright,
+                file_version,
+                product_version,
+                sign_cert,
+                sign_password,
+                sign_thumbprint,
+                timestamp_url,
+                signtool,
+            },
+            threads,
+            core_mode,
+            json_mode,
+            &cancel,
+        )?,
+
         Commands::Comment {
             archive,
             text,
@@ -323,6 +430,19 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         } => archive::comment(archive, text, clear, json_mode)?,
 
         Commands::Template { action } => template::run(action, json_mode)?,
+
+        Commands::Sign { action } => sign::run(action, json_mode, &cancel)?,
+
+        Commands::Analyze {
+            inputs,
+            exclude,
+            gitignore,
+            privacy,
+            top,
+            rules_only,
+        } => analyze::analyze(
+            inputs, exclude, gitignore, privacy, top, rules_only, json_mode,
+        )?,
 
         Commands::Info => inspect::info(json_mode)?,
 
@@ -352,6 +472,43 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
                 json_mode,
             })?;
         }
+
+        Commands::Mount {
+            archive,
+            drive,
+            label,
+            password,
+            no_vault,
+            encoding,
+        } => mount::mount(
+            archive, drive, label, password, no_vault, encoding, json_mode,
+        )?,
+
+        Commands::Unmount { target } => mount::unmount(target, json_mode)?,
+
+        Commands::Mounts => mount::list(json_mode)?,
+
+        Commands::UpdateManifest {
+            version,
+            notes,
+            notes_file,
+            channel,
+            published_at,
+            base_url,
+            assets,
+            asset_kinds,
+            output,
+        } => update_manifest::run(
+            version,
+            notes,
+            notes_file,
+            channel,
+            published_at,
+            base_url,
+            assets,
+            asset_kinds,
+            output,
+        )?,
     }
 
     Ok(())

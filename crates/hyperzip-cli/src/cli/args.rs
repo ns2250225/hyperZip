@@ -1,6 +1,7 @@
 use crate::cli::commands::Commands;
 use clap::{Parser, Subcommand, ValueEnum};
 use hyperzip_core::hash::HashAlgorithm;
+use hyperzip_core::sfx::SfxPayloadFormat;
 use hyperzip_core::types::{CodecChoice, CompressionPreset, FaultPolicy, OverwritePolicy};
 use hyperzip_win::cpu::CoreMode;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "hzip",
-    version = "2.0.2",
+    version = "2.1.0",
     about = "HyperZip  — Ultra-fast native Rust multi-format archiver for Windows",
     long_about = None
 )]
@@ -143,6 +144,120 @@ impl From<CliHashAlgo> for HashAlgorithm {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliSfxPayload {
+    #[value(name = "7z", alias = "sevenz", alias = "7zip")]
+    SevenZ,
+    #[value(name = "zip")]
+    Zip,
+}
+
+impl From<CliSfxPayload> for SfxPayloadFormat {
+    fn from(p: CliSfxPayload) -> Self {
+        match p {
+            CliSfxPayload::SevenZ => SfxPayloadFormat::SevenZ,
+            CliSfxPayload::Zip => SfxPayloadFormat::Zip,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliSfxLang {
+    Auto,
+    Zh,
+    En,
+    Ja,
+}
+
+impl CliSfxLang {
+    pub(crate) fn manifest_code(self) -> Option<String> {
+        match self {
+            CliSfxLang::Auto => None,
+            CliSfxLang::Zh => Some("zh-CN".to_string()),
+            CliSfxLang::En => Some("en-US".to_string()),
+            CliSfxLang::Ja => Some("ja-JP".to_string()),
+        }
+    }
+
+    pub(crate) fn warning_lang(self) -> &'static str {
+        match self {
+            CliSfxLang::Auto | CliSfxLang::Zh => "zh",
+            CliSfxLang::En => "en",
+            CliSfxLang::Ja => "ja",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliSignAlgo {
+    /// Ed25519 + SHA-256 (fast, compact, recommended default)
+    Ed25519,
+    /// ECDSA P-256 + SHA-256 (enterprise / OpenSSL friendly)
+    P256,
+    /// SM2 + SM3 (Chinese national standard GM/T 0003-2012)
+    Sm2,
+}
+
+impl From<CliSignAlgo> for hyperzip_core::sign::SignAlgorithm {
+    fn from(a: CliSignAlgo) -> Self {
+        match a {
+            CliSignAlgo::Ed25519 => hyperzip_core::sign::SignAlgorithm::Ed25519,
+            CliSignAlgo::P256 => hyperzip_core::sign::SignAlgorithm::EcdsaP256,
+            CliSignAlgo::Sm2 => hyperzip_core::sign::SignAlgorithm::Sm2,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SignCmd {
+    /// Generate a keypair for the chosen signature algorithm
+    Keygen {
+        /// Signature algorithm (ed25519 | p256 | sm2)
+        #[arg(long, value_enum, default_value_t = CliSignAlgo::Ed25519)]
+        algo: CliSignAlgo,
+        /// SM2 distinguishing identifier (default: 1234567812345678)
+        #[arg(long)]
+        dist_id: Option<String>,
+        /// Write the secret key hex to this file instead of stdout
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Sign a file or archive and write a detached signature envelope
+    Sign {
+        /// File or archive to sign
+        file: PathBuf,
+        /// Signature algorithm (ed25519 | p256 | sm2)
+        #[arg(long, value_enum, default_value_t = CliSignAlgo::Ed25519)]
+        algo: CliSignAlgo,
+        /// Read the secret key (hex) from a file (recommended over --secret-key)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Read the secret key (hex) from standard input
+        #[arg(long)]
+        secret_key_stdin: bool,
+        /// Secret key hex. Prefer --key-file / --secret-key-stdin / HYPERZIP_SIGN_SECRET_KEY
+        #[arg(long, env = "HYPERZIP_SIGN_SECRET_KEY")]
+        secret_key: Option<String>,
+        /// SM2 distinguishing identifier (default: 1234567812345678)
+        #[arg(long)]
+        dist_id: Option<String>,
+        /// Output signature path (default: <file>.ed25519.sig / .p256.sig / .sm2)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify a file or archive against a detached signature
+    Verify {
+        /// File or archive to verify
+        file: PathBuf,
+        /// Signature file path (default: derived from the algorithm / file name)
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Trusted public key hex; enforces the signer identity
+        #[arg(long)]
+        public_key: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 pub(crate) enum TemplateCmd {
     /// List saved compression templates
@@ -169,6 +284,13 @@ pub(crate) enum TemplateCmd {
         exclude: Vec<String>,
         #[arg(long)]
         gitignore: bool,
+        /// Save a template that trains + embeds a Zstd custom dictionary (.tar.zst / .zst)
+        #[arg(long)]
+        zstd_dict: bool,
+        /// Mixed compression strategy rule for matched files, repeatable
+        /// (e.g. --rule "*.log=zstd:ultra" --rule "*.png=store" --rule "*.db=lzma2")
+        #[arg(long = "rule", value_name = "PATTERN=SPEC")]
+        rule: Vec<String>,
     },
     /// Remove a saved compression template by name
     Remove { name: String },

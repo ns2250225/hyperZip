@@ -16,12 +16,24 @@ pub(crate) fn run(action: TemplateCmd, json_mode: bool) -> Result<()> {
             } else {
                 for t in &cfg.compress_templates {
                     println!(
-                        "{}  [{} / {:?}]  excludes={}  gitignore={}",
+                        "{}  [{} / {:?}]  excludes={}  gitignore={}{}",
                         t.name,
                         t.format.default_extension(),
                         t.preset,
                         t.exclude_patterns.join(","),
-                        t.respect_gitignore
+                        t.respect_gitignore,
+                        if t.rules.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "  rules=[{}]",
+                                t.rules
+                                    .iter()
+                                    .map(|r| r.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            )
+                        }
                     );
                 }
             }
@@ -37,6 +49,8 @@ pub(crate) fn run(action: TemplateCmd, json_mode: bool) -> Result<()> {
             privacy,
             exclude,
             gitignore,
+            zstd_dict,
+            rule,
         } => {
             let fmt = ArchiveFormat::from_path_extension(Path::new(&format!("a.{format}")))
                 .with_context(|| format!("Unsupported format: {format}"))?;
@@ -47,6 +61,13 @@ pub(crate) fn run(action: TemplateCmd, json_mode: bool) -> Result<()> {
                 Some(ref s) => Some(VolumePreset::parse_size_str(s)?),
                 None => None,
             };
+            let rules = rule
+                .iter()
+                .map(|r| {
+                    hyperzip_core::strategy::CompressRule::parse(r)
+                        .map_err(|e| anyhow::anyhow!("invalid --rule '{r}': {e}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let tpl = CompressTemplate {
                 name: name.clone(),
                 format: fmt,
@@ -60,6 +81,8 @@ pub(crate) fn run(action: TemplateCmd, json_mode: bool) -> Result<()> {
                 privacy_mode: privacy,
                 exclude_patterns: exclude,
                 respect_gitignore: gitignore,
+                zstd_dict,
+                rules,
             };
             cfg.upsert_template(tpl.clone());
             cfg.save()?;

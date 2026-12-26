@@ -47,6 +47,7 @@ pub(crate) fn run_par2_command(
                 block_size,
                 recovery_block_count: recovery_blocks,
                 use_gpu: !no_gpu,
+                ..Default::default()
             };
             let cb = make_progress_callback(json_mode);
             let report = par2::create_par2(&files, &index, &opts, cancel, Some(&cb))?;
