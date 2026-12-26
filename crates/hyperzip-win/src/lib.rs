@@ -11,24 +11,26 @@
 //! - Mark of the Web (`:Zone.Identifier`) ADS inheritance (`motw`)
 //! - AMSI in-memory buffer & Windows Defender (`MpCmdRun.exe`) scanning (`av_scan`)
 //! - Windows Hello / Credential UI verification gate (`hello`)
+//! - Optional read-only WinFsp drive mounting (`winfsp_mount`)
 
 pub mod av_scan;
 pub mod clipboard;
 pub mod cpu;
 pub mod dpapi;
 pub mod drag_drop;
+pub mod drop_target;
 pub mod fs_io;
-#[cfg(windows)]
-pub mod gf16_gpu;
 pub mod hello;
 pub mod lzms;
 pub mod motw;
 pub mod power;
 pub mod shell_batch;
+pub mod shell_open;
 pub mod shell_reg;
 pub mod taskbar;
 pub mod theme;
 pub mod toast;
+pub mod winfsp_mount;
 
 use thiserror::Error;
 

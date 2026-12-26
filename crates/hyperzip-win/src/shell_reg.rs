@@ -14,6 +14,10 @@ use std::path::Path;
 /// COM CLSID for `hyperzip-shell.dll`'s Win11 `IExplorerCommand` root submenu.
 pub const HYPERZIP_SHELL_CLSID: &str = "{8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D90}";
 
+/// COM CLSID for `hyperzip-shell.dll`'s Explorer drop handler (`IPersistFile` +
+/// `IDropTarget`) that prompts to append dropped files into an archive icon.
+pub const HYPERZIP_DROP_HANDLER_CLSID: &str = "{8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D99}";
+
 /// HKCU registry key storing shared shell-extension state (active edition executable).
 pub const HYPERZIP_APP_REG_KEY: &str = "Software\\HyperZip";
 
@@ -55,7 +59,7 @@ pub struct BuiltinItemOverride {
     pub submenu: String,
 }
 
-/// The 11 built-in HyperZip context-menu verbs, in their default order.
+/// The 13 built-in HyperZip context-menu verbs, in their default order.
 ///
 /// Tuple layout: `(verb_key, default_label, command_template_uses_%1, files_only)`.
 /// `command_template` should contain `%1` where the selected path is substituted.
@@ -70,6 +74,12 @@ pub const BUILTIN_DEFS: &[(&str, &str, &str, bool)] = &[
         "02_extract_each",
         "分别解压到同名文件夹",
         "--extract-each",
+        true,
+    ),
+    (
+        "02b_extract_and_delete",
+        "解压并删除原包",
+        "--extract-and-delete",
         true,
     ),
     ("03_extract_to", "解压到指定文件夹...", "--extract-to", true),
@@ -90,8 +100,51 @@ pub const BUILTIN_DEFS: &[(&str, &str, &str, bool)] = &[
     ("05_add_7z", "极限压缩为 .7z", "--add-7z", false),
     ("06_add_custom", "添加到压缩包...", "--add-dialog", false),
     ("07_hash", "校验哈希", "--hash", true),
+    ("07b_mount_ro", "挂载为只读磁盘", "--mount-ro", true),
     ("08_open_gui", "用 HyperZip 打开", "", true),
 ];
+
+/// `AppliesTo` expression that hides a verb on directories.
+const FILES_ONLY_APPLIES_TO: &str = "System.ItemType:<>\"Directory\"";
+
+/// File extensions that the read-only WinFsp mount backends can serve.
+///
+/// Kept in sync with `hyperzip_core::mount::MOUNTABLE_EXTENSIONS`; this crate stays
+/// dependency-free on purpose, so the list is duplicated instead of imported.
+const MOUNTABLE_EXTENSIONS: &[&str] = &[".iso", ".zip", ".7z", ".vhd", ".vhdx"];
+
+/// Extra `AppliesTo` restriction for verbs that only make sense on specific file types.
+///
+/// Explorer evaluates `AppliesTo` as an Advanced Query Syntax expression, so a plain
+/// `OR` chain over `System.FileExtension` keeps such verbs out of the menu for
+/// everything the feature cannot handle.
+fn verb_extension_filter(verb: &str) -> Option<String> {
+    if verb != "07b_mount_ro" {
+        return None;
+    }
+    let mut expr = String::from("System.FileExtension:=");
+    for (i, ext) in MOUNTABLE_EXTENSIONS.iter().enumerate() {
+        if i > 0 {
+            expr.push_str(" OR ");
+        }
+        expr.push_str(&format!("\"{ext}\""));
+    }
+    Some(expr)
+}
+
+/// Resolve the `AppliesTo` registry value for one built-in verb.
+///
+/// An extension filter is strictly narrower than the generic "not a directory" rule,
+/// so it replaces it instead of being combined with it.
+fn verb_applies_to(verb: &str, files_only: bool) -> Option<String> {
+    if let Some(filter) = verb_extension_filter(verb) {
+        return Some(filter);
+    }
+    if files_only {
+        return Some(FILES_ONLY_APPLIES_TO.to_string());
+    }
+    None
+}
 
 /// Persist the installed HyperZip executable path so the shared `hyperzip-shell.dll`
 /// COM extension always launches the active installation.
@@ -455,6 +508,13 @@ mod win_reg {
             None,
             &format!("\"{gui}\" \"%1\""),
         )?;
+        // Drag files from Explorer onto an archive icon -> prompt to append via the
+        // shared hyperzip-shell drop handler DLL.
+        set_reg_sz(
+            &format!("{progid}\\shellex\\DropHandler"),
+            None,
+            super::HYPERZIP_DROP_HANDLER_CLSID,
+        )?;
         Ok(())
     }
 
@@ -672,6 +732,16 @@ mod win_reg {
             let inproc = format!("{clsid_key}\\InprocServer32");
             set_reg_sz(&inproc, None, &dll.to_string_lossy())?;
             set_reg_sz(&inproc, Some("ThreadingModel"), "Apartment")?;
+
+            // Drop handler COM class used by the archive ProgID's shellex\DropHandler.
+            let drop_key = format!(
+                "Software\\Classes\\CLSID\\{}",
+                super::HYPERZIP_DROP_HANDLER_CLSID
+            );
+            set_reg_sz(&drop_key, None, "HyperZip Drop Handler")?;
+            let drop_inproc = format!("{drop_key}\\InprocServer32");
+            set_reg_sz(&drop_inproc, None, &dll.to_string_lossy())?;
+            set_reg_sz(&drop_inproc, Some("ThreadingModel"), "Apartment")?;
         }
 
         // 2. Unified cascading context menu on `AllFilesystemObjects` so single files,
@@ -800,13 +870,20 @@ mod win_reg {
 
         // 2b. Top-level leaves.
         for (leaf_key, r) in top_builtins {
-            let applies_to = if r.files_only { files_only } else { None };
+            let applies_to = super::verb_applies_to(r.verb, r.files_only);
             let command = if r.flag.is_empty() {
                 format!("\"{gui}\" \"%1\"")
             } else {
                 format!("\"{gui}\" {} \"%1\"", r.flag)
             };
-            add_sub_verb(&sub, &leaf_key, r.label, &icon_val, &command, applies_to)?;
+            add_sub_verb(
+                &sub,
+                &leaf_key,
+                r.label,
+                &icon_val,
+                &command,
+                applies_to.as_deref(),
+            )?;
         }
         for (leaf_key, item) in top_customs {
             let leaf_icon = if item.icon.trim().is_empty() {
@@ -853,7 +930,7 @@ mod win_reg {
             let mut leaf_slot = 0u32;
             for r in resolved.iter().filter(|r| r.submenu == name.as_str()) {
                 let ls = take_slot(&mut leaf_slot);
-                let applies_to = if r.files_only { files_only } else { None };
+                let applies_to = super::verb_applies_to(r.verb, r.files_only);
                 let command = if r.flag.is_empty() {
                     format!("\"{gui}\" \"%1\"")
                 } else {
@@ -865,7 +942,7 @@ mod win_reg {
                     r.label,
                     &icon_val,
                     &command,
-                    applies_to,
+                    applies_to.as_deref(),
                 )?;
             }
             for item in enabled_custom
@@ -893,6 +970,16 @@ mod win_reg {
         // 3. ProgID & optional file associations
         write_progid(gui_exe)?;
 
+        // Wire the drop handler on the HyperZip archive ProgID so files dropped onto
+        // an archive icon can prompt "append to archive".
+        if shell_dll.is_some() {
+            set_reg_sz(
+                "Software\\Classes\\HyperZip.Archive\\shellex\\DropHandler",
+                None,
+                super::HYPERZIP_DROP_HANDLER_CLSID,
+            )?;
+        }
+
         if associate_extensions {
             for ext in ASSOCIABLE_EXTENSIONS {
                 let key = format!("Software\\Classes\\{ext}\\OpenWithProgids");
@@ -911,6 +998,11 @@ mod win_reg {
         // ProgID we are about to delete.
         let _ = clear_default_archive_app();
         delete_tree(&format!("Software\\Classes\\CLSID\\{HYPERZIP_SHELL_CLSID}"));
+        let drop_clsid_key = format!(
+            "Software\\Classes\\CLSID\\{}",
+            super::HYPERZIP_DROP_HANDLER_CLSID
+        );
+        delete_tree(&drop_clsid_key);
         delete_tree("Software\\Classes\\*\\shell\\HyperZip");
         delete_tree("Software\\Classes\\Directory\\shell\\HyperZip");
         delete_tree("Software\\Classes\\AllFilesystemObjects\\shell\\HyperZip");

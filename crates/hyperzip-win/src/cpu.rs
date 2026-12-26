@@ -23,6 +23,22 @@ impl CoreMode {
             CoreMode::EOnly => "e-only",
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            CoreMode::All => 0,
+            CoreMode::POnly => 1,
+            CoreMode::EOnly => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CoreMode::POnly,
+            2 => CoreMode::EOnly,
+            _ => CoreMode::All,
+        }
+    }
 }
 
 /// Detected CPU SIMD instruction set features.
@@ -215,36 +231,87 @@ fn detect_windows_cpu_sets(logical_cores: usize) -> Option<CpuTopology> {
     }
 }
 
-/// Bind the current OS thread to the requested core class (P-cores, E-cores, or All).
-pub fn apply_current_thread_core_mode(mode: CoreMode, topo: &CpuTopology) -> bool {
+#[cfg(windows)]
+unsafe fn apply_thread_handle_core_mode(
+    thread: windows::Win32::Foundation::HANDLE,
+    mode: CoreMode,
+    topo: &CpuTopology,
+) -> bool {
+    use windows::Win32::System::Threading::{
+        SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_NORMAL,
+    };
+
+    let ids: &[u32] = match mode {
+        CoreMode::All => &[],
+        CoreMode::POnly => &topo.p_core_cpu_set_ids,
+        CoreMode::EOnly => &topo.e_core_cpu_set_ids,
+    };
+
+    let priority = match mode {
+        CoreMode::EOnly => THREAD_PRIORITY_BELOW_NORMAL,
+        _ => THREAD_PRIORITY_NORMAL,
+    };
+    let _ = SetThreadPriority(thread, priority);
+
+    if ids.is_empty() {
+        // Reset affinity to unrestricted
+        SetThreadSelectedCpuSets(thread, &[]).as_bool()
+    } else {
+        SetThreadSelectedCpuSets(thread, ids).as_bool()
+    }
+}
+
+/// Return the current OS thread identifier (used to dynamically update CPU affinity).
+pub fn current_thread_id() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        windows::Win32::System::Threading::GetCurrentThreadId()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Bind a specific running OS thread (by ID) to the requested core class.
+pub fn apply_thread_core_mode_by_id(thread_id: u32, mode: CoreMode, topo: &CpuTopology) -> bool {
+    if thread_id == 0 {
+        return false;
+    }
     #[cfg(windows)]
     {
+        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
-            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            OpenThread, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
         };
 
         unsafe {
-            let thread = GetCurrentThread();
-            let ids: &[u32] = match mode {
-                CoreMode::All => &[],
-                CoreMode::POnly => &topo.p_core_cpu_set_ids,
-                CoreMode::EOnly => &topo.e_core_cpu_set_ids,
+            let Ok(handle) = OpenThread(
+                THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+                false,
+                thread_id,
+            ) else {
+                return false;
             };
-
-            let priority = match mode {
-                CoreMode::EOnly => THREAD_PRIORITY_BELOW_NORMAL,
-                _ => THREAD_PRIORITY_NORMAL,
-            };
-            let _ = SetThreadPriority(thread, priority);
-
-            if ids.is_empty() {
-                // Reset affinity to unrestricted
-                SetThreadSelectedCpuSets(thread, &[]).as_bool()
-            } else {
-                SetThreadSelectedCpuSets(thread, ids).as_bool()
-            }
+            let ok = apply_thread_handle_core_mode(handle, mode, topo);
+            let _ = CloseHandle(handle);
+            ok
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread_id, mode, topo);
+        false
+    }
+}
+
+/// Bind the current OS thread to the requested core class (P-cores, E-cores, or All).
+pub fn apply_current_thread_core_mode(mode: CoreMode, topo: &CpuTopology) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let thread = windows::Win32::System::Threading::GetCurrentThread();
+        apply_thread_handle_core_mode(thread, mode, topo)
     }
     #[cfg(not(windows))]
     {

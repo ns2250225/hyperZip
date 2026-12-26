@@ -7,26 +7,41 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows::core::{implement, Error, Interface, GUID, HRESULT, PWSTR};
+use std::sync::Mutex;
+use windows::core::{implement, Error, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HMODULE, S_FALSE, S_OK,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HMODULE, HWND, POINTL, S_FALSE, S_OK,
 };
-use windows::Win32::System::Com::{CoTaskMemAlloc, IBindCtx, IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::{
+    CoTaskMemAlloc, IBindCtx, IClassFactory, IClassFactory_Impl, IDataObject, IPersistFile,
+    IPersistFile_Impl, IPersist_Impl, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows::Win32::UI::Shell::{
-    IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
-    IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, SIGDN_FILESYSPATH,
+use windows::Win32::System::Ole::{
+    IDropTarget, IDropTarget_Impl, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
+    DROPEFFECT_NONE,
 };
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Shell::{
+    DragQueryFileW, IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand,
+    IExplorerCommand_Impl, IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, HDROP,
+    SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
 
 /// COM CLSID matching `hyperzip_win::shell_reg::HYPERZIP_SHELL_CLSID`:
 /// `{8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D90}`
 const CLSID_HYPERZIP_COMMAND: GUID = GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D90);
+
+/// COM CLSID matching `hyperzip_win::shell_reg::HYPERZIP_DROP_HANDLER_CLSID`:
+/// `{8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D99}`
+const CLSID_HYPERZIP_DROP_HANDLER: GUID = GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D99);
 
 static DLL_REF_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -158,6 +173,7 @@ fn detect_shell_language() -> ShellLang {
 enum SubAction {
     SmartExtract,
     ExtractEach,
+    ExtractAndDelete,
     Convert7z,
     ConvertTarZst,
     AddZip,
@@ -201,6 +217,10 @@ impl SubAction {
             (Self::ExtractEach, ShellLang::EnUs) => "Extract Each to Folder".to_string(),
             (Self::ExtractEach, ShellLang::JaJp) => "それぞれ同名フォルダに展開".to_string(),
 
+            (Self::ExtractAndDelete, ShellLang::ZhCn) => "解压并删除原包".to_string(),
+            (Self::ExtractAndDelete, ShellLang::EnUs) => "Extract and Delete Archive".to_string(),
+            (Self::ExtractAndDelete, ShellLang::JaJp) => "展開して元アーカイブを削除".to_string(),
+
             (Self::Convert7z, ShellLang::ZhCn) => "批量转换为 .7z".to_string(),
             (Self::Convert7z, ShellLang::EnUs) => "Convert to .7z (Batch)".to_string(),
             (Self::Convert7z, ShellLang::JaJp) => ".7z に一括変換".to_string(),
@@ -235,6 +255,7 @@ impl SubAction {
         match self {
             Self::SmartExtract => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D91),
             Self::ExtractEach => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D97),
+            Self::ExtractAndDelete => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D9C),
             Self::Convert7z => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D9A),
             Self::ConvertTarZst => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D9B),
             Self::AddZip => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D93),
@@ -262,6 +283,9 @@ impl SubAction {
             Self::ExtractEach => {
                 cmd.arg("--extract-each").args(paths);
             }
+            Self::ExtractAndDelete => {
+                cmd.arg("--extract-and-delete").args(paths);
+            }
             Self::Convert7z => {
                 cmd.arg("--convert-to-7z").args(paths);
             }
@@ -285,6 +309,248 @@ impl SubAction {
             }
         }
         let _ = cmd.spawn();
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hdrop_formatetc() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+/// Extract the list of dropped filesystem paths from an OLE `IDataObject` (`CF_HDROP`).
+unsafe fn extract_hdrop_paths(data: Option<&IDataObject>) -> Vec<PathBuf> {
+    let Some(data) = data else {
+        return Vec::new();
+    };
+    let fmt = hdrop_formatetc();
+    let Ok(mut medium) = data.GetData(&fmt) else {
+        return Vec::new();
+    };
+    let hdrop = HDROP(medium.u.hGlobal.0);
+    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let len = DragQueryFileW(hdrop, i, None);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = DragQueryFileW(hdrop, i, Some(&mut buf[..]));
+        if copied > 0 {
+            let s = String::from_utf16_lossy(&buf[..copied as usize]);
+            paths.push(PathBuf::from(s));
+        }
+    }
+    ReleaseStgMedium(&mut medium);
+    paths
+}
+
+fn has_hdrop(data: Option<&IDataObject>) -> bool {
+    let Some(data) = data else {
+        return false;
+    };
+    let fmt = hdrop_formatetc();
+    unsafe { data.QueryGetData(&fmt).is_ok() }
+}
+
+fn confirm_append(archive: &Path, files: &[PathBuf]) -> bool {
+    let lang = detect_shell_language();
+    let title = match lang {
+        ShellLang::ZhCn => "HyperZip 追加文件",
+        ShellLang::EnUs => "HyperZip — Add to Archive",
+        ShellLang::JaJp => "HyperZip — アーカイブに追加",
+    };
+    let ask = match lang {
+        ShellLang::ZhCn => format!(
+            "是否将以下 {} 项追加到压缩包？\n\n{}\n\n{}",
+            files.len(),
+            archive.display(),
+            files
+                .iter()
+                .take(12)
+                .map(|p| p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        ShellLang::EnUs => format!(
+            "Add the following {} item(s) to the archive?\n\n{}\n\n{}",
+            files.len(),
+            archive.display(),
+            files
+                .iter()
+                .take(12)
+                .map(|p| p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        ShellLang::JaJp => format!(
+            "次の {} 項目をアーカイブに追加しますか？\n\n{}\n\n{}",
+            files.len(),
+            archive.display(),
+            files
+                .iter()
+                .take(12)
+                .map(|p| p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
+    let title_w = to_wide(title);
+    let ask_w = to_wide(&ask);
+    unsafe {
+        let res = MessageBoxW(
+            HWND::default(),
+            PCWSTR(ask_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        res.0 == IDYES.0
+    }
+}
+
+/// Shell drop handler (`IPersistFile` + `IDropTarget`) for archive icons.
+///
+/// Explorer loads the target archive path via `IPersistFile::Load`, then passes the
+/// dragged files through `IDropTarget::Drop`. We show a clear confirmation dialog
+/// and, on confirmation, launch HyperZip with `--append-to <archive> <files...>`.
+#[implement(IDropTarget, IPersistFile)]
+struct HyperZipDropHandler {
+    archive: Mutex<Option<PathBuf>>,
+}
+
+impl IPersist_Impl for HyperZipDropHandler_Impl {
+    fn GetClassID(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_HYPERZIP_DROP_HANDLER)
+    }
+}
+
+impl IPersistFile_Impl for HyperZipDropHandler_Impl {
+    fn IsDirty(&self) -> HRESULT {
+        S_FALSE
+    }
+
+    fn Load(
+        &self,
+        pszfilename: &PCWSTR,
+        _dwmode: windows::Win32::System::Com::STGM,
+    ) -> windows::core::Result<()> {
+        if pszfilename.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        let s = unsafe { pszfilename.to_string() }.map_err(|_| Error::from(E_POINTER))?;
+        if let Ok(mut guard) = self.archive.lock() {
+            *guard = Some(PathBuf::from(s));
+        }
+        Ok(())
+    }
+
+    fn Save(&self, _pszfilename: &PCWSTR, _fremember: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn SaveCompleted(&self, _pszfilename: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn GetCurFile(&self) -> windows::core::Result<PWSTR> {
+        let path = self
+            .archive
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let w = to_wide(&path);
+        unsafe {
+            let mem = CoTaskMemAlloc(w.len() * std::mem::size_of::<u16>()) as *mut u16;
+            if mem.is_null() {
+                return Err(Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), mem, w.len());
+            Ok(PWSTR(mem))
+        }
+    }
+}
+
+impl IDropTarget_Impl for HyperZipDropHandler_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let effect = if has_hdrop(pdataobj) {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        if !pdweffect.is_null() {
+            unsafe { *pdweffect = effect };
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        if !pdweffect.is_null() {
+            unsafe { *pdweffect = DROPEFFECT_COPY };
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: Option<&IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        if !pdweffect.is_null() {
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+        }
+        let Some(archive) = self.archive.lock().ok().and_then(|g| g.as_ref().cloned()) else {
+            return Ok(());
+        };
+        let files = unsafe { extract_hdrop_paths(pdataobj) };
+        if files.is_empty() {
+            return Ok(());
+        }
+        if !confirm_append(&archive, &files) {
+            return Ok(());
+        }
+        let mut cmd = Command::new(gui_exe_path());
+        cmd.arg("--append-to").arg(&archive).args(&files);
+        let _ = cmd.spawn();
+        if !pdweffect.is_null() {
+            unsafe { *pdweffect = DROPEFFECT_COPY };
+        }
+        Ok(())
     }
 }
 
@@ -446,6 +712,7 @@ impl IExplorerCommand_Impl for HyperZipRootCommand_Impl {
         let commands: Vec<IExplorerCommand> = [
             SubAction::SmartExtract,
             SubAction::ExtractEach,
+            SubAction::ExtractAndDelete,
             SubAction::Convert7z,
             SubAction::ConvertTarZst,
             SubAction::AddZip,
@@ -496,6 +763,39 @@ impl IClassFactory_Impl for HyperZipClassFactory_Impl {
     }
 }
 
+#[implement(IClassFactory)]
+struct HyperZipDropClassFactory;
+
+impl IClassFactory_Impl for HyperZipDropClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Option<&windows::core::IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut c_void,
+    ) -> windows::core::Result<()> {
+        if ppvobject.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        if punkouter.is_some() {
+            return Err(Error::from(E_NOINTERFACE));
+        }
+        let handler: IDropTarget = HyperZipDropHandler {
+            archive: Mutex::new(None),
+        }
+        .into();
+        unsafe { handler.query(riid, ppvobject).ok() }
+    }
+
+    fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
+        if flock.as_bool() {
+            DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+        } else {
+            DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 /// # Safety
 /// Must be called by the Windows COM runtime with valid (or null-checked) `rclsid`, `riid`, and `ppv` pointers.
 #[no_mangle]
@@ -508,11 +808,15 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
     *ppv = std::ptr::null_mut();
-    if *rclsid != CLSID_HYPERZIP_COMMAND {
-        return CLASS_E_CLASSNOTAVAILABLE;
+    if *rclsid == CLSID_HYPERZIP_COMMAND {
+        let factory: IClassFactory = HyperZipClassFactory.into();
+        return factory.query(riid, ppv);
     }
-    let factory: IClassFactory = HyperZipClassFactory.into();
-    factory.query(riid, ppv)
+    if *rclsid == CLSID_HYPERZIP_DROP_HANDLER {
+        let factory: IClassFactory = HyperZipDropClassFactory.into();
+        return factory.query(riid, ppv);
+    }
+    CLASS_E_CLASSNOTAVAILABLE
 }
 
 /// # Safety

@@ -6,6 +6,12 @@ authors.workspace = true
 license-file.workspace = true
 description = "Windows 10/11 native OS integration layer for HyperZip (P/E cores, DPAPI, ITaskbarList3, IDataObject, SetEndOfFile, Shell Registration)"
 
+[features]
+default = []
+# Kept for API compatibility: the D3D12 compute-shader backend moved into
+# `hyperzip-core` behind its `par2-gpu` feature, so this crate no longer ships
+# any GPU bindings.
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -15,16 +21,14 @@ zeroize.workspace = true
 windows = { workspace = true, features = [
     "implement",
     "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
