@@ -1,27 +1,61 @@
-# Winget package manifest template for HyperZip (PRD Section 4.5)
+# Winget package manifest for HyperZip (portable ZIP distribution)
+#
+# Install with:  winget install HyperZip.HyperZip
+#
+# The manifest ships the *portable* archive that the release workflow publishes
+# (`HyperZip-win-<arch>.zip`), so no MSI build step is required and the package
+# works on every Windows 10/11 SKU.
+#
+# NOTE: `InstallerSha256` must be refreshed after every release. The release
+# workflow prints the SHA-256 of each published asset; paste it here (or run
+# `winget create` / `winget upgrade` locally to regenerate the manifest).
 PackageIdentifier: HyperZip.HyperZip
-PackageVersion: 2.0.2
+PackageVersion: 2.1.0
 PackageLocale: zh-CN
 Publisher: HyperZip Contributors
+PublisherUrl: https://github.com/ns2250225/hyperZip
+PublisherSupportUrl: https://github.com/ns2250225/hyperZip/issues
 PackageName: HyperZip
 License: LicenseRef-MITNC-1.1
+LicenseUrl: https://github.com/ns2250225/hyperZip/blob/main/LICENSE
 ShortDescription: 基于 Rust 构建的 Windows 极致性能多格式压缩与解压桌面软件
-Tags:
-  - archive
-  - compression
-  - zip
-  - 7z
-  - zstd
-  - rust
+Description: |-
+  HyperZip 是一款用 Rust 编写的 Windows 原生多格式压缩/解压工具，支持 ZIP、7Z、TAR、
+  RAR、ISO、WIM、DMG、VHD、MSI、NSIS、Inno Setup 等 30 余种格式的浏览与解压，
+  并提供自解压包（SFX）制作、只读磁盘挂载（WinFsp）、PAR2 修复、统一数字签名
+  （Ed25519 / ECDSA P-256 / SM2 国密）等桌面端能力。
+
+  同时提供 `hzip` 命令行工具与 Windows 11 资源管理器右键菜单集成。
+ManifestType: installer
+ManifestVersion: 1.6.0
 Installers:
   - Architecture: x64
-    InstallerType: wix
-    Scope: user
-    InstallerSwitches:
-      Silent: /quiet /norestart
-      SilentWithProgress: /passive /norestart
-    # Update InstallerUrl and InstallerSha256 after publishing the signed/built MSI asset.
-    InstallerUrl: https://github.com/ns2250225/hyperZip/releases/download/v2.0.2/HyperZip-2.0.2-x64.msi
+    InstallerType: zip
+    InstallerUrl: https://github.com/ns2250225/hyperZip/releases/download/v2.1.0/HyperZip-win-x64.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
-ManifestType: singleton
-ManifestVersion: 1.6.0
+  - Architecture: arm64
+    InstallerType: zip
+    InstallerUrl: https://github.com/ns2250225/hyperZip/releases/download/v2.1.0/HyperZip-win-arm64.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+Commands:
+  - hzip
+  - HyperZip
+FileExtensions:
+  - zip
+  - 7z
+  - tar
+  - tgz
+  - gz
+  - zst
+  - xz
+  - bz2
+  - rar
+  - iso
+  - cab
+  - wim
+  - dmg
+  - vhd
+  - vhdx
+  - msi
+  - lzh
+  - lz4
