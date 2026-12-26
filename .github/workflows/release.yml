@@ -51,7 +51,7 @@ jobs:
           HYPERZIP_UPDATE_ED25519_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_ED25519_PUBKEY }}
           HYPERZIP_UPDATE_SM2_PUBKEY: ${{ secrets.HYPERZIP_UPDATE_SM2_PUBKEY }}
         run: cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
-      - name: Build SFX stub (minimal engine: ZIP + 7z only)
+      - name: "Build SFX stub (minimal engine: ZIP + 7z only)"
         shell: pwsh
         # Built on its own so `hyperzip-core` is compiled with the minimal feature
         # set (no MSI/NSIS/Inno, no TAR family, no disk images, no D3D12 PAR2,
