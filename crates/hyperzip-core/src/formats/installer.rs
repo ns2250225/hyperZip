@@ -1,17 +1,19 @@
 //! Installer & Package Unpacking Support (Read-Only):
 //! - `.msi` / `.msp` / `.mst` / `.cfb` (OLE Compound File Binary via pure-Rust `cfb`,
 //!   plus automatic inspection of embedded `MSCF` CAB streams!)
-//! - `.exe` SFX self-extracting executables (7z / RAR4 / RAR5 / ZIP overlay detection & extraction)
 //! - NSIS installers: per-file directory tree reconstruction from script bytecode
 //!   (`EW_EXTRACTFILE` + `SetOutPath`), string tables (Unicode/ANSI), solid and non-solid
 //!   LZMA / Zlib / BZip2 / Deflate payloads, with raw block dump fallback.
 //! - Inno Setup installers: per-file directory tree reconstruction from `[Files]` / `[Dirs]`
 //!   tables and chunk location tables (Stored / Zlib / LZMA1 / LZMA2 / BZip2 payloads with
 //!   checksum verification), with raw payload fallback.
+//!
+//! Self-extracting (`.exe`) payload support lives in [`crate::formats::sfx_archive`].
 
-use crate::encoding::EncodingChoice;
+pub use super::inno_slices::{
+    inspect_inno_slices, merge_inno_slices, InnoSliceInfo, InnoSliceMergeReport, InnoSliceReport,
+};
 use crate::error::{HyperError, HyperResult};
-use crate::formats::{readonly_archives, sevenz_engine, zip_engine};
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, ExtractOptions, ExtractReport,
@@ -69,6 +71,11 @@ pub(super) fn decode_msi_stream_name(raw: &str) -> String {
 
 pub fn list_msi(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    if super::msi::is_msp_path(path) {
+        if let Ok(result) = super::msi::list_msp(path, archive_size) {
+            return Ok(result);
+        }
+    }
     if let Some(result) = super::msi::try_list_msi(path, archive_size)? {
         return Ok(result);
     }
@@ -227,6 +234,13 @@ pub fn extract_msi(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
+    // Standalone `.msp` without a base MSI: unpack embedded patch CAB payloads and
+    // expose transform substorages as `.mst` files.
+    if super::msi::is_msp_path(path) && opts.msi_base.is_none() {
+        if let Some(report) = super::msi::try_extract_msp_payload(path, dest_root, opts, cancel)? {
+            return Ok(report);
+        }
+    }
     if let Some(report) = super::msi::try_extract_msi(path, dest_root, opts, cancel)? {
         return Ok(report);
     }
@@ -372,6 +386,11 @@ pub fn read_msi_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
+    if super::msi::is_msp_path(path) {
+        if let Some(bytes) = super::msi::try_read_msp_entry_bytes(path, entry_path, max_bytes)? {
+            return Ok(bytes);
+        }
+    }
     if let Some(bytes) = super::msi::try_read_msi_entry_bytes(path, entry_path, max_bytes)? {
         return Ok(bytes);
     }
@@ -455,6 +474,14 @@ pub fn read_msi_entry_bytes(
 }
 
 /// Derive the CAB stem used in the virtual tree (`[MSI-Contents]/<stem>/...`) from a stream path.
+/// Scan `haystack` for the first occurrence of `needle`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn cabinet_name_stem(raw_stream_path: &str, expected_stem: &str) -> bool {
     let clean = raw_stream_path.trim_start_matches('/');
     let display: String = clean
@@ -629,8 +656,19 @@ pub fn list_nsis(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
 }
 
 pub fn list_inno(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
+    let passwords = crate::engine::gather_candidate_passwords(None, true);
+    list_inno_with_passwords(path, &passwords)
+}
+
+/// Password-aware variant of [`list_inno`]; `passwords` are tried in order.
+pub fn list_inno_with_passwords(
+    path: &Path,
+    passwords: &[String],
+) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
-    if let Some(result) = super::inno_tree::try_list_inno(path, archive_size)? {
+    if let Some(result) =
+        super::inno_tree::try_list_inno_with_passwords(path, archive_size, passwords)?
+    {
         return Ok(result);
     }
     let block_off = detect_inno_payload(path)
@@ -795,7 +833,24 @@ pub fn extract_inno(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
-    if let Some(report) = super::inno_tree::try_extract_inno(path, dest_root, opts, cancel)? {
+    let passwords = crate::engine::gather_candidate_passwords(
+        opts.password.as_deref(),
+        opts.use_password_vault,
+    );
+    extract_inno_with_passwords(path, dest_root, opts, &passwords, cancel)
+}
+
+/// Password-aware variant of [`extract_inno`]; `passwords` are tried in order.
+pub fn extract_inno_with_passwords(
+    path: &Path,
+    dest_root: &Path,
+    opts: &ExtractOptions,
+    passwords: &[String],
+    cancel: &CancelToken,
+) -> HyperResult<ExtractReport> {
+    if let Some(report) =
+        super::inno_tree::try_extract_inno_with_passwords(path, dest_root, opts, passwords, cancel)?
+    {
         return Ok(report);
     }
     let start = Instant::now();
@@ -885,7 +940,20 @@ pub fn read_inno_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
-    if let Some(bytes) = super::inno_tree::try_read_inno_entry_bytes(path, entry_path, max_bytes)? {
+    let passwords = crate::engine::gather_candidate_passwords(None, true);
+    read_inno_entry_bytes_with_passwords(path, entry_path, max_bytes, &passwords)
+}
+
+/// Password-aware variant of [`read_inno_entry_bytes`].
+pub fn read_inno_entry_bytes_with_passwords(
+    path: &Path,
+    entry_path: &str,
+    max_bytes: usize,
+    passwords: &[String],
+) -> HyperResult<Vec<u8>> {
+    if let Some(bytes) = super::inno_tree::try_read_inno_entry_bytes_with_passwords(
+        path, entry_path, passwords, max_bytes,
+    )? {
         return Ok(bytes);
     }
     let block_off = detect_inno_payload(path)
@@ -905,163 +973,5 @@ pub fn read_inno_entry_bytes(
         inflate_zlib_stream(&raw[4..], max_bytes as u64)
     } else {
         Ok(raw)
-    }
-}
-
-// ================================ SFX Self-Extracting Executables ================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SfxKind {
-    SevenZ,
-    Rar,
-    Zip,
-}
-
-/// Scan a PE executable (`.exe`) for an embedded 7z, RAR4/RAR5, or ZIP archive payload.
-/// Returns `(kind, byte_offset)` if a valid SFX stub is found.
-pub fn detect_sfx_payload(path: &Path) -> Option<(SfxKind, u64)> {
-    let mut f = File::open(path).ok()?;
-    let file_len = f.metadata().ok()?.len();
-    if file_len < 64 {
-        return None;
-    }
-    let mut mz = [0u8; 2];
-    f.read_exact(&mut mz).ok()?;
-    if &mz != b"MZ" {
-        return None;
-    }
-
-    // Scan up to the first 16 MiB for the SFX archive header (typical SFX stubs are 100KB–2MB)
-    let scan_len = file_len.min(16 * 1024 * 1024) as usize;
-    let mut buf = vec![0u8; scan_len];
-    f.seek(SeekFrom::Start(0)).ok()?;
-    f.read_exact(&mut buf).ok()?;
-
-    // 1. 7z SFX signature
-    if let Some(pos) = find_bytes(&buf, b"7z\xBC\xAF\x27\x1C") {
-        if pos >= 64 {
-            return Some((SfxKind::SevenZ, pos as u64));
-        }
-    }
-
-    // 2. RAR5 / RAR4 SFX signature
-    if let Some(pos) = find_bytes(&buf, b"Rar!\x1A\x07\x01\x00") {
-        if pos >= 64 {
-            return Some((SfxKind::Rar, pos as u64));
-        }
-    }
-    if let Some(pos) = find_bytes(&buf, b"Rar!\x1A\x07\x00") {
-        if pos >= 64 {
-            return Some((SfxKind::Rar, pos as u64));
-        }
-    }
-
-    // 3. ZIP SFX (must also have an End of Central Directory `PK\x05\x06` near the end of file)
-    if let Some(pos) = find_bytes(&buf, b"PK\x03\x04") {
-        if pos >= 64 {
-            let tail_len = file_len.min(65558) as usize;
-            let mut tail = vec![0u8; tail_len];
-            if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok()
-                && f.read_exact(&mut tail).is_ok()
-                && find_bytes(&tail, b"PK\x05\x06").is_some()
-            {
-                return Some((SfxKind::Zip, pos as u64));
-            }
-        }
-    }
-
-    None
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn materialize_sfx_slice(
-    path: &Path,
-    offset: u64,
-    ext: &str,
-) -> HyperResult<tempfile::NamedTempFile> {
-    let mut src = File::open(path)?;
-    src.seek(SeekFrom::Start(offset))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix("hyperzip_sfx_")
-        .suffix(ext)
-        .tempfile()?;
-    std::io::copy(&mut src, tmp.as_file_mut())?;
-    tmp.as_file_mut().flush()?;
-    Ok(tmp)
-}
-
-pub fn list_sfx(
-    path: &Path,
-    encoding: EncodingChoice,
-    passwords: &[String],
-) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
-    let (kind, offset) = detect_sfx_payload(path).ok_or_else(|| {
-        HyperError::UnsupportedFormat("Executable does not contain a supported SFX payload".into())
-    })?;
-    let (mut info, entries) = match kind {
-        SfxKind::Zip => zip_engine::list_zip(path, encoding)?,
-        SfxKind::SevenZ => {
-            let tmp = materialize_sfx_slice(path, offset, ".7z")?;
-            sevenz_engine::list_7z(tmp.path(), passwords)?
-        }
-        SfxKind::Rar => {
-            let tmp = materialize_sfx_slice(path, offset, ".rar")?;
-            readonly_archives::list_rar(tmp.path(), passwords)?
-        }
-    };
-    info.path = path.to_path_buf();
-    info.format = ArchiveFormat::Sfx;
-    info.comment = Some(format!("SFX {:?} payload at offset 0x{offset:x}", kind));
-    Ok((info, entries))
-}
-
-pub fn extract_sfx(
-    path: &Path,
-    dest_root: &Path,
-    opts: &ExtractOptions,
-    passwords: &[String],
-    cancel: &CancelToken,
-) -> HyperResult<ExtractReport> {
-    let (kind, offset) = detect_sfx_payload(path).ok_or_else(|| {
-        HyperError::UnsupportedFormat("Executable does not contain a supported SFX payload".into())
-    })?;
-    match kind {
-        SfxKind::Zip => zip_engine::extract_zip(path, dest_root, opts, passwords, cancel, None),
-        SfxKind::SevenZ => {
-            let tmp = materialize_sfx_slice(path, offset, ".7z")?;
-            sevenz_engine::extract_7z(tmp.path(), dest_root, opts, passwords, cancel, None)
-        }
-        SfxKind::Rar => {
-            let tmp = materialize_sfx_slice(path, offset, ".rar")?;
-            readonly_archives::extract_rar(tmp.path(), dest_root, opts, passwords, cancel)
-        }
-    }
-}
-
-pub fn read_sfx_entry_bytes(
-    path: &Path,
-    entry: &ArchiveEntry,
-    passwords: &[String],
-    max_bytes: usize,
-) -> HyperResult<Vec<u8>> {
-    let (kind, offset) = detect_sfx_payload(path).ok_or_else(|| {
-        HyperError::UnsupportedFormat("Executable does not contain a supported SFX payload".into())
-    })?;
-    match kind {
-        SfxKind::Zip => zip_engine::read_zip_entry_bytes(path, entry.index, passwords, max_bytes),
-        SfxKind::SevenZ => {
-            let tmp = materialize_sfx_slice(path, offset, ".7z")?;
-            sevenz_engine::read_7z_entry_bytes(tmp.path(), &entry.path, passwords, max_bytes)
-        }
-        SfxKind::Rar => {
-            let tmp = materialize_sfx_slice(path, offset, ".rar")?;
-            readonly_archives::read_rar_entry_bytes(tmp.path(), &entry.path, passwords, max_bytes)
-        }
     }
 }

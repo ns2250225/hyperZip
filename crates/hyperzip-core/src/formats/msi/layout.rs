@@ -1,6 +1,8 @@
+use super::features::resolve_feature_components;
 use super::tables::read_msi_table_rows;
 use crate::error::{HyperError, HyperResult};
 use crate::formats::installer::decode_msi_stream_name;
+use crate::types::MsiFeatureFilter;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -213,6 +215,26 @@ fn load_source_cab_meta(path: &Path, source: &CabSource) -> HyperResult<CabMeta>
 }
 
 pub(super) fn build_msi_layout(path: &Path) -> Option<MsiLayout> {
+    build_msi_layout_internal(path, None, None).map(|(layout, _)| layout)
+}
+
+/// Build the MSI install layout with an optional CAB base directory override
+/// (used when the database has been copied to a temporary path after a
+/// transform/patch was applied) and an optional Feature filter.
+/// Returns the layout plus filter/patch warnings.
+pub(super) fn build_msi_layout_filtered(
+    path: &Path,
+    cab_base_dir: Option<&Path>,
+    filter: Option<&MsiFeatureFilter>,
+) -> Option<(MsiLayout, Vec<String>)> {
+    build_msi_layout_internal(path, cab_base_dir, filter)
+}
+
+fn build_msi_layout_internal(
+    path: &Path,
+    cab_base_dir: Option<&Path>,
+    filter: Option<&MsiFeatureFilter>,
+) -> Option<(MsiLayout, Vec<String>)> {
     let rows = read_msi_table_rows(path)?;
 
     let f = File::open(path).ok()?;
@@ -238,7 +260,7 @@ pub(super) fn build_msi_layout(path: &Path) -> Option<MsiLayout> {
         }
     }
 
-    let msi_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let msi_dir = cab_base_dir.unwrap_or_else(|| path.parent().unwrap_or_else(|| Path::new(".")));
     let mut sources: Vec<CabSource> = Vec::new();
     let mut locator_to_idx: HashMap<CabLocator, usize> = HashMap::new();
     let mut media_ranges: Vec<(u64, usize)> = Vec::new();
@@ -302,10 +324,19 @@ pub(super) fn build_msi_layout(path: &Path) -> Option<MsiLayout> {
 
     let component_dirs: HashMap<String, String> = rows
         .components
-        .into_iter()
+        .iter()
         .filter(|row| row.len() >= 2)
         .map(|row| (row[0].clone(), row[1].clone()))
         .collect();
+
+    // Resolve optional Feature filter to a set of selected components.
+    let feature_filter = filter.filter(|f| f.is_active());
+    let selection = feature_filter
+        .map(|f| resolve_feature_components(&rows.features, &rows.feature_components, f));
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(sel) = &selection {
+        warnings.extend(sel.warnings.iter().cloned());
+    }
 
     let mut cab_metas: Vec<CabMeta> = Vec::with_capacity(sources.len());
     for source in &sources {
@@ -316,22 +347,48 @@ pub(super) fn build_msi_layout(path: &Path) -> Option<MsiLayout> {
 
     let mut used_paths = HashSet::new();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
-    for segs in dir_memo.values() {
-        if !segs.is_empty() {
-            let p = segs.join("/");
-            if safe_relative_path(&p) {
-                dirs.insert(p);
+    if selection.is_none() {
+        for segs in dir_memo.values() {
+            if !segs.is_empty() {
+                let p = segs.join("/");
+                if safe_relative_path(&p) {
+                    dirs.insert(p);
+                }
+            }
+        }
+    } else if let Some(sel) = &selection {
+        // Only keep directories belonging to selected components; parents of kept
+        // files are added below as files are processed.
+        for (component, dir_key) in &component_dirs {
+            if !sel.keeps_component(component) {
+                continue;
+            }
+            if let Some(segs) = dir_memo.get(dir_key) {
+                if !segs.is_empty() {
+                    let p = segs.join("/");
+                    if safe_relative_path(&p) {
+                        dirs.insert(p);
+                    }
+                }
             }
         }
     }
 
     let mut files = Vec::new();
+    let mut skipped_by_filter = 0usize;
     for file_row in &rows.files {
         let file_key = &file_row[0];
         let component = &file_row[1];
         let filename_field = &file_row[2];
         let declared_size = file_row[3].parse::<u64>().unwrap_or(0);
         let sequence = file_row[4].parse::<u64>().unwrap_or(0);
+
+        if let Some(sel) = &selection {
+            if !sel.keeps_component(component) {
+                skipped_by_filter += 1;
+                continue;
+            }
+        }
 
         let long_name = safe_name_part(&msi_long_name(filename_field));
         if long_name.is_empty() || long_name == ".." {
@@ -417,11 +474,26 @@ pub(super) fn build_msi_layout(path: &Path) -> Option<MsiLayout> {
         });
     }
 
-    Some(MsiLayout {
-        files,
-        dirs: dirs.into_iter().collect(),
-        sources,
-    })
+    if let Some(f) = feature_filter {
+        let selected_count = files.len();
+        let total_considered = selected_count + skipped_by_filter;
+        warnings.push(format!(
+            "MSI Feature filter applied: include=[{}], exclude=[{}]; selected {} of {} file(s)",
+            f.include.join(", "),
+            f.exclude.join(", "),
+            selected_count,
+            total_considered
+        ));
+    }
+
+    Some((
+        MsiLayout {
+            files,
+            dirs: dirs.into_iter().collect(),
+            sources,
+        },
+        warnings,
+    ))
 }
 
 pub(super) fn find_media_source(sequence: u64, ranges: &[(u64, usize)]) -> Option<usize> {

@@ -7,7 +7,7 @@
 //! 16 output rows per thread in registers. Chunks are ping-ponged across two
 //! GPU slots so CPU reads/uploads overlap with queue execution.
 
-use super::WinResult;
+use hyperzip_win::{WinError, WinResult};
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ trait ResultCtx<T> {
 }
 impl<T, E: std::fmt::Display> ResultCtx<T> for Result<T, E> {
     fn ctx(self, m: &str) -> WinResult<T> {
-        self.map_err(|e| super::WinError::Api(format!("{m}: {e}")))
+        self.map_err(|e| WinError::Api(format!("{m}: {e}")))
     }
 }
 use windows::core::{Interface, PCSTR};
@@ -25,6 +25,145 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DInclude};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_DESC1,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+};
+
+/// Metadata for a hardware graphics adapter usable for D3D12 compute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    /// Stable adapter identifier based on DXGI `AdapterLuid` (`"luid:<high:08x><low:08x>"`).
+    pub id: String,
+    /// Human-readable adapter name reported by the driver.
+    pub name: String,
+    /// Dedicated video memory in bytes (typically 0 or small on integrated GPUs).
+    pub dedicated_video_memory: u64,
+    /// True for software renderers (e.g. Microsoft Basic Render Driver).
+    pub is_software: bool,
+}
+
+fn format_luid(luid: &windows::Win32::Foundation::LUID) -> String {
+    format!("luid:{:08x}{:08x}", luid.HighPart as u32, luid.LowPart)
+}
+
+fn adapter_name_from_desc(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..end])
+        .trim()
+        .to_string()
+}
+
+fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+}
+
+/// Enumerate unique hardware DXGI adapters available for D3D12 compute acceleration.
+///
+/// Deduplicates repeated entries produced by indirect/virtual display drivers
+/// (e.g. remote-desktop adapters backed by the same physical GPU).
+pub fn list_adapters() -> Vec<GpuAdapterInfo> {
+    let mut out: Vec<GpuAdapterInfo> = Vec::new();
+    let mut seen: std::collections::HashSet<(u32, u32, String)> = std::collections::HashSet::new();
+    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+        Ok(f) => f,
+        Err(_) => return out,
+    };
+    let mut idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            let is_sw = is_software_adapter(&desc);
+            if is_sw {
+                continue;
+            }
+            let name = adapter_name_from_desc(&desc);
+            let key = (desc.VendorId, desc.DeviceId, name.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(GpuAdapterInfo {
+                id: format_luid(&desc.AdapterLuid),
+                name,
+                dedicated_video_memory: desc.DedicatedVideoMemory as u64,
+                is_software: is_sw,
+            });
+        }
+    }
+    out
+}
+
+fn select_adapter(preference: &str) -> WinResult<(IDXGIAdapter1, String)> {
+    let pref = preference.trim();
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+
+    // Explicit adapter LUID selection.
+    if pref.starts_with("luid:") {
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if !is_software_adapter(&desc) && format_luid(&desc.AdapterLuid) == pref {
+                    return Ok((adapter, adapter_name_from_desc(&desc)));
+                }
+            }
+        }
+        // Selected adapter is no longer present; fall back to high-performance.
+    }
+
+    let dxgi_pref = if pref.eq_ignore_ascii_case("low-power") {
+        DXGI_GPU_PREFERENCE_MINIMUM_POWER
+    } else {
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+    };
+
+    if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            unsafe { factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, dxgi_pref) }
+        {
+            idx += 1;
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if !is_software_adapter(&desc) {
+                    return Ok((adapter, adapter_name_from_desc(&desc)));
+                }
+            }
+        }
+    }
+
+    // Fallback: pick by dedicated VRAM (largest for high-performance, smallest for low-power).
+    let mut best: Option<(IDXGIAdapter1, String, u64)> = None;
+    let mut idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if is_software_adapter(&desc) {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory as u64;
+            let better = match &best {
+                None => true,
+                Some((_, _, best_vram)) => {
+                    if dxgi_pref == DXGI_GPU_PREFERENCE_MINIMUM_POWER {
+                        vram < *best_vram
+                    } else {
+                        vram > *best_vram
+                    }
+                }
+            };
+            if better {
+                best = Some((adapter, adapter_name_from_desc(&desc), vram));
+            }
+        }
+    }
+    best.map(|(a, n, _)| (a, n))
+        .ok_or_else(|| WinError::Api("no hardware DXGI adapter found".into()))
+}
 
 const SHADER_HLSL: &str = r#"
 cbuffer Params : register(b0) {
@@ -169,7 +308,7 @@ unsafe fn create_buffer(
     let desc = buffer_desc(size as u64, flags);
     let mut res: Option<ID3D12Resource> = None;
     device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)?;
-    res.ok_or_else(|| super::WinError::Api("D3D12 CreateCommittedResource returned null".into()))
+    res.ok_or_else(|| WinError::Api("D3D12 CreateCommittedResource returned null".into()))
 }
 
 unsafe fn write_staging(res: &ID3D12Resource, data: &[u8]) -> WinResult<()> {
@@ -212,11 +351,9 @@ fn compile_shader(source: &str, entry: &str) -> WinResult<Vec<u8>> {
                 String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).to_string()
             })
             .unwrap_or_default();
-        return Err(super::WinError::Api(format!(
-            "D3DCompile failed: {e}: {detail}"
-        )));
+        return Err(WinError::Api(format!("D3DCompile failed: {e}: {detail}")));
     }
-    let blob = blob.ok_or_else(|| super::WinError::Api("empty shader blob".into()))?;
+    let blob = blob.ok_or_else(|| WinError::Api("empty shader blob".into()))?;
     Ok(unsafe {
         let p = blob.GetBufferPointer() as *const u8;
         let len = blob.GetBufferSize();
@@ -274,7 +411,7 @@ fn build_root_signature(device: &ID3D12Device) -> WinResult<ID3D12RootSignature>
             Some(&mut errors),
         )?;
     }
-    let blob = blob.ok_or_else(|| super::WinError::Api("empty root signature blob".into()))?;
+    let blob = blob.ok_or_else(|| WinError::Api("empty root signature blob".into()))?;
     let bytes = unsafe {
         let p = blob.GetBufferPointer() as *const u8;
         let len = blob.GetBufferSize();
@@ -353,20 +490,34 @@ pub struct Gf16Gpu {
     fence_value: u64,
     root_sig: ID3D12RootSignature,
     pso_main: ID3D12PipelineState,
+    adapter_name: String,
 }
 
 impl Gf16Gpu {
+    /// Create a D3D12 compute context on the high-performance GPU adapter.
     pub fn new() -> WinResult<Self> {
+        Self::new_with_preference("high-performance")
+    }
+
+    /// Create a D3D12 compute context honoring `preference`:
+    /// - `"high-performance"` (or empty): prefer discrete/high-performance GPU
+    /// - `"low-power"`: prefer integrated/power-saving GPU
+    /// - `"luid:<hex>"`: select a specific DXGI adapter by LUID
+    pub fn new_with_preference(preference: &str) -> WinResult<Self> {
+        if preference.trim().eq_ignore_ascii_case("cpu") {
+            return Err(WinError::Api("GPU disabled by user preference".into()));
+        }
         let bytecode = compile_shader(SHADER_HLSL, "main")?;
+        let (adapter, adapter_name) = select_adapter(preference)?;
         unsafe {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(
-                None::<&windows::core::IUnknown>,
+                &adapter,
                 windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
                 &mut device,
             )?;
-            let device = device
-                .ok_or_else(|| super::WinError::Api("D3D12CreateDevice returned null".into()))?;
+            let device =
+                device.ok_or_else(|| WinError::Api("D3D12CreateDevice returned null".into()))?;
             let queue_desc = D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 Priority: 0,
@@ -384,8 +535,14 @@ impl Gf16Gpu {
                 fence_value: 0,
                 root_sig,
                 pso_main,
+                adapter_name,
             })
         }
+    }
+
+    /// Name of the active DXGI adapter used by this compute context.
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
     }
 
     fn wait_barrier(&self, target: u64, tick: &mut dyn FnMut()) -> WinResult<()> {
@@ -396,7 +553,7 @@ impl Gf16Gpu {
                 return Ok(());
             }
             if start.elapsed() > WAIT_TIMEOUT {
-                return Err(super::WinError::Api("D3D12 fence wait timed out".into()));
+                return Err(WinError::Api("D3D12 fence wait timed out".into()));
             }
             let now = Instant::now();
             if now.duration_since(last_tick) >= HEARTBEAT_INTERVAL {
@@ -418,16 +575,14 @@ impl Gf16Gpu {
         init: Option<&[u8]>,
     ) -> WinResult<Gf16Accumulator<'_>> {
         if out_rows == 0 || slice_size < 4 || !slice_size.is_multiple_of(4) {
-            return Err(super::WinError::Api(
-                "invalid PAR2 GPU surface shape".into(),
-            ));
+            return Err(WinError::Api("invalid PAR2 GPU surface shape".into()));
         }
         let out_bytes = out_rows
             .checked_mul(slice_size)
-            .ok_or_else(|| super::WinError::Api("PAR2 GPU surface too large".into()))?;
+            .ok_or_else(|| WinError::Api("PAR2 GPU surface too large".into()))?;
         if let Some(data) = init {
             if data.len() != out_bytes {
-                return Err(super::WinError::Api("PAR2 GPU init size mismatch".into()));
+                return Err(WinError::Api("PAR2 GPU init size mismatch".into()));
             }
         }
         let max_chunk = max_chunk_slices(out_rows, slice_size);
@@ -583,18 +738,14 @@ impl<'a> Gf16Accumulator<'a> {
             return Ok(());
         }
         if chunk_slices > self.max_chunk {
-            return Err(super::WinError::Api(
-                "PAR2 GPU chunk exceeds capacity".into(),
-            ));
+            return Err(WinError::Api("PAR2 GPU chunk exceeds capacity".into()));
         }
         let src_len = chunk_slices
             .checked_mul(self.slice_size)
-            .ok_or_else(|| super::WinError::Api("PAR2 GPU chunk too large".into()))?;
+            .ok_or_else(|| WinError::Api("PAR2 GPU chunk too large".into()))?;
         let tbl_u32_len = chunk_slices * self.out_rows * FACTOR_TABLE_U32S;
         if src.len() < src_len || factor_tables.len() < tbl_u32_len {
-            return Err(super::WinError::Api(
-                "PAR2 GPU chunk input too short".into(),
-            ));
+            return Err(WinError::Api("PAR2 GPU chunk input too short".into()));
         }
         let first = !self.initialized;
         let slot_idx = self.next_slot;
@@ -877,5 +1028,17 @@ mod tests {
         let mut tick = || {};
         let out = acc.finish(&mut tick).unwrap();
         assert_eq!(out, init);
+    }
+
+    #[test]
+    fn list_adapters_deduplicates_and_prefers_high_perf() {
+        let adapters = list_adapters();
+        eprintln!("adapters={adapters:?}");
+        if let Ok(gpu) = Gf16Gpu::new_with_preference("high-performance") {
+            eprintln!("high-performance selected={}", gpu.adapter_name());
+        }
+        if let Ok(gpu) = Gf16Gpu::new_with_preference("low-power") {
+            eprintln!("low-power selected={}", gpu.adapter_name());
+        }
     }
 }

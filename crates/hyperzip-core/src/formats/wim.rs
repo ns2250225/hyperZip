@@ -176,9 +176,11 @@ fn parse_wim_header(path: &Path) -> HyperResult<WimHeader> {
 
 /// Discover all SWM split parts belonging to `path`.
 /// For single-part `.wim`/`.esd`, returns `vec![path.to_path_buf()]`.
-fn discover_wim_parts(path: &Path, hdr: &WimHeader) -> Vec<PathBuf> {
+/// Missing sibling parts referenced by the header's `total_parts` produce an
+/// explicit `MissingVolume` error naming the expected file.
+fn discover_wim_parts(path: &Path, hdr: &WimHeader) -> HyperResult<Vec<PathBuf>> {
     if hdr.total_parts <= 1 {
-        return vec![path.to_path_buf()];
+        return Ok(vec![path.to_path_buf()]);
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
@@ -199,6 +201,13 @@ fn discover_wim_parts(path: &Path, hdr: &WimHeader) -> Vec<PathBuf> {
     let p1 = parent.join(format!("{base_stem}.{ext}"));
     if p1.exists() {
         parts.push(p1);
+    } else if hdr._part_number == 1 {
+        return Err(HyperError::MissingVolume(format!(
+            "'{}' (expected part 1/{} of {})",
+            p1.display(),
+            hdr.total_parts,
+            path.display()
+        )));
     } else {
         parts.push(path.to_path_buf());
     }
@@ -207,10 +216,16 @@ fn discover_wim_parts(path: &Path, hdr: &WimHeader) -> Vec<PathBuf> {
         if pn.exists() {
             parts.push(pn);
         } else {
-            break;
+            return Err(HyperError::MissingVolume(format!(
+                "'{}' (expected part {}/{} of {})",
+                pn.display(),
+                n,
+                hdr.total_parts,
+                path.display()
+            )));
         }
     }
-    parts
+    Ok(parts)
 }
 
 /// Decompress a single WIM XPRESS (plain LZ77, non-Huffman) chunk.
@@ -741,7 +756,7 @@ fn parse_metadata_dir_tree(
 
 fn build_wim_tree(path: &Path) -> HyperResult<(WimHeader, Vec<PathBuf>, Vec<WimTreeEntry>)> {
     let hdr = parse_wim_header(path)?;
-    let parts = discover_wim_parts(path, &hdr);
+    let parts = discover_wim_parts(path, &hdr)?;
     let resources = parse_lookup_table(&parts, &hdr)?;
 
     let mut entries = Vec::new();

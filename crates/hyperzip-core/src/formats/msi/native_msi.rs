@@ -14,8 +14,17 @@ extern "system" {
     fn MsiViewExecute(view: Handle, record: Handle) -> u32;
     fn MsiViewFetch(view: Handle, record: *mut Handle) -> u32;
     fn MsiRecordGetStringW(record: Handle, field: u32, buf: *mut u16, len: *mut u32) -> u32;
+    fn MsiDatabaseApplyTransformW(
+        db: Handle,
+        transform_path: *const u16,
+        error_conditions: i32,
+    ) -> u32;
+    fn MsiDatabaseCommit(db: Handle) -> u32;
     fn MsiCloseHandle(handle: Handle) -> u32;
 }
+
+/// `MSIDBOPEN_TRANSACT = (LPCWSTR)1`
+const MSIDBOPEN_TRANSACT: *const u16 = std::ptr::dangling::<u16>();
 
 struct MsiHandle(Handle);
 impl Drop for MsiHandle {
@@ -122,11 +131,67 @@ pub fn read_tables(path: &Path) -> Option<MsiTableRows> {
             )
         })
         .collect();
+    // The Feature / FeatureComponents tables are optional (older or minimal MSI files).
+    let features = query(
+        db_guard.0,
+        "SELECT `Feature`, `Feature_Parent` FROM `Feature`",
+        2,
+    )
+    .unwrap_or_default();
+    let feature_components = query(
+        db_guard.0,
+        "SELECT `Feature_`, `Component_` FROM `FeatureComponents`",
+        2,
+    )
+    .unwrap_or_default();
 
     Some(MsiTableRows {
         files,
         directories,
         components,
         media,
+        features,
+        feature_components,
     })
+}
+
+/// Apply a standalone `.mst` transform file to an MSI database file in place.
+/// The database must be opened with `MSIDBOPEN_TRANSACT` and committed afterwards.
+pub fn apply_transform_file(
+    msi_path: &Path,
+    transform_path: &Path,
+    flags: i32,
+) -> Result<(), String> {
+    let msi_w: Vec<u16> = std::ffi::OsStr::new(msi_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let transform_w: Vec<u16> = std::ffi::OsStr::new(transform_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut db = 0u32;
+    let rc = unsafe { MsiOpenDatabaseW(msi_w.as_ptr(), MSIDBOPEN_TRANSACT, &mut db) };
+    if rc != ERROR_SUCCESS {
+        return Err(format!(
+            "MsiOpenDatabaseW(transact) failed for '{}' (error {rc})",
+            msi_path.display()
+        ));
+    }
+    let db_guard = MsiHandle(db);
+    let rc = unsafe { MsiDatabaseApplyTransformW(db_guard.0, transform_w.as_ptr(), flags) };
+    if rc != ERROR_SUCCESS {
+        return Err(format!(
+            "MsiDatabaseApplyTransformW failed for '{}' (error {rc})",
+            transform_path.display()
+        ));
+    }
+    let rc = unsafe { MsiDatabaseCommit(db_guard.0) };
+    if rc != ERROR_SUCCESS {
+        return Err(format!(
+            "MsiDatabaseCommit failed for '{}' (error {rc})",
+            msi_path.display()
+        ));
+    }
+    Ok(())
 }

@@ -1,5 +1,5 @@
 use super::layout::{
-    build_msi_layout, selected_path, CabLocator, CabSource, MsiContent, PreparedTarget,
+    build_msi_layout_filtered, selected_path, CabLocator, CabSource, MsiContent, PreparedTarget,
 };
 #[cfg(windows)]
 use super::native_fdi::run_fdi_pass;
@@ -21,7 +21,22 @@ pub fn try_extract_msi(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<Option<ExtractReport>> {
-    let Some(layout) = build_msi_layout(path) else {
+    let prepared = super::transform::prepare_msi_for_extract(path, opts)?;
+    let (msi_file, cab_base_dir, pre_warnings, tempdir) = match prepared {
+        Some(p) => (p.msi_path, p.cab_base_dir, p.warnings, p.tempdir),
+        None => (path.to_path_buf(), None, Vec::new(), None),
+    };
+    let Some((layout, layout_warnings)) = build_msi_layout_filtered(
+        &msi_file,
+        cab_base_dir.as_deref(),
+        opts.msi_features.as_ref(),
+    ) else {
+        if tempdir.is_some() {
+            return Err(HyperError::CorruptedArchive(format!(
+                "MSI database could not be read after applying transforms/patch: {}",
+                path.display()
+            )));
+        }
         return Ok(None);
     };
     let start = Instant::now();
@@ -34,13 +49,15 @@ pub fn try_extract_msi(
     let guard = Arc::new(ZipBombGuard::new(opts.security.clone()));
     let policy = OverwritePolicy::from_options(opts);
 
+    let mut warnings = pre_warnings;
+    warnings.extend(layout_warnings);
     let mut report = ExtractReport {
         output_dir: dest_root.to_path_buf(),
         extracted_files: 0,
         extracted_dirs: 0,
         total_bytes: 0,
         skipped_corrupt: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
         elapsed_ms: 0,
         smart_subfolder_created: false,
         skipped_existing: 0,
@@ -131,7 +148,7 @@ pub fn try_extract_msi(
                         std::fs::create_dir_all(parent)?;
                     }
                     let copy_res = (|| -> HyperResult<()> {
-                        let f = File::open(path)?;
+                        let f = File::open(&msi_file)?;
                         let mut comp = cfb::CompoundFile::open(f).map_err(|e| {
                             HyperError::CorruptedArchive(format!("Invalid OLE/MSI file: {e}"))
                         })?;
@@ -185,7 +202,7 @@ pub fn try_extract_msi(
             }
             cancel.check()?;
             let item = &prepared[idx];
-            let result = fallback_cab_file(path, source, item, &guard);
+            let result = fallback_cab_file(&msi_file, source, item, &guard);
             match result {
                 Ok(_) => completed[idx] = true,
                 Err(e) => {
@@ -213,6 +230,108 @@ pub fn try_extract_msi(
         }
     }
 
+    report.elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok(Some(report))
+}
+
+/// Standalone extraction of an `.msp` patch package payload: files inside embedded
+/// patch CAB streams under `[MSP-Contents]/...` and transform substorages under
+/// `[MSP-Transforms]/<name>.mst` (as standalone `.mst` files).
+pub fn try_extract_msp_payload(
+    path: &Path,
+    dest_root: &Path,
+    opts: &ExtractOptions,
+    cancel: &CancelToken,
+) -> HyperResult<Option<ExtractReport>> {
+    if !super::transform::is_msp_path(path) {
+        return Ok(None);
+    }
+    let archive_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (_info, entries) = match super::transform::list_msp(path, archive_size) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let start = Instant::now();
+    std::fs::create_dir_all(dest_root)?;
+    let selected: HashSet<String> = opts
+        .selected_entries
+        .iter()
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
+        .collect();
+    let guard = Arc::new(ZipBombGuard::new(opts.security.clone()));
+    let policy = OverwritePolicy::from_options(opts);
+    let mut report = ExtractReport {
+        output_dir: dest_root.to_path_buf(),
+        extracted_files: 0,
+        extracted_dirs: 0,
+        total_bytes: 0,
+        skipped_corrupt: Vec::new(),
+        warnings: Vec::new(),
+        elapsed_ms: 0,
+        smart_subfolder_created: false,
+        skipped_existing: 0,
+    };
+    let mut extracted_any = false;
+    let mut transform_count = 0usize;
+    for entry in &entries {
+        cancel.check()?;
+        if !selected.is_empty() && !selected_path(&entry.path, &selected) {
+            continue;
+        }
+        let bytes = match super::transform::try_read_msp_entry_bytes(
+            path,
+            &entry.path,
+            entry.size.max(1) as usize,
+        ) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("Failed to read MSP entry '{}': {e}", entry.path));
+                report.skipped_corrupt.push(CorruptEntryReport {
+                    entry_path: entry.path.clone(),
+                    reason: e.to_string(),
+                    offset: None,
+                });
+                continue;
+            }
+        };
+        guard.check_entry_header(&entry.path, 0, bytes.len() as u64)?;
+        let desired = sanitize_archive_path(&entry.path, dest_root, &opts.security)?;
+        let Some(out_path) = policy.resolve(&desired) else {
+            report.skipped_existing += 1;
+            continue;
+        };
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, bytes.len() as u64)?;
+        out.write_all(&bytes)?;
+        out.flush()?;
+        guard.record_written_bytes(
+            &entry.path,
+            bytes.len() as u64,
+            bytes.len() as u64,
+            entry.size,
+        )?;
+        extracted_any = true;
+        if entry.method == "MSP-Transform" {
+            transform_count += 1;
+        }
+        report.extracted_files += 1;
+        report.total_bytes += bytes.len() as u64;
+    }
+    if !extracted_any {
+        report.warnings.push(
+            "MSI patch package (.msp) contains no extractable CAB payload or transform substorage"
+                .to_string(),
+        );
+    } else if transform_count > 0 {
+        report.warnings.push(format!(
+            "MSI patch package extracted standalone ({transform_count} transform(s) exposed as .mst; set msi_base to apply them to an MSI database)"
+        ));
+    }
     report.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(Some(report))
 }

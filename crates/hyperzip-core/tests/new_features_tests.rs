@@ -306,6 +306,8 @@ fn test_templates_and_gitignore_exclude() {
         privacy_mode: true,
         exclude_patterns: vec!["target/".to_string()],
         respect_gitignore: true,
+        zstd_dict: false,
+        rules: vec![],
     };
     cfg.upsert_template(tpl);
     assert!(cfg.find_template("RUST-SRC").is_some());
@@ -788,4 +790,173 @@ fn batch_move_entries_single_pass_in_7z_and_tar_zst() {
         fs::read_to_string(uout.join("dst_dir/keep.txt")).unwrap(),
         "keep payload"
     );
+}
+
+#[test]
+fn zip_mixed_strategy_rules_choose_per_file_methods() {
+    use hyperzip_core::strategy::parse_rules;
+
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("src");
+    fs::create_dir_all(input.join("logs")).unwrap();
+    let log_data = b"log line\n".repeat(4000);
+    let db_data = b"database row;".repeat(4000);
+    // High-entropy payload that Smart Store would also pick; rule must force store too.
+    let png_data: Vec<u8> = (0..64 * 1024)
+        .map(|i| ((i * 7919 + (i >> 3) * 31 + (i >> 9)) & 0xff) as u8)
+        .collect();
+    fs::write(input.join("logs/app.log"), &log_data).unwrap();
+    fs::write(input.join("data.db"), &db_data).unwrap();
+    fs::write(input.join("image.png"), &png_data).unwrap();
+
+    let rules = parse_rules("*.log = zstd:ultra\n*.png = store\n*.db = lzma2").unwrap();
+    assert_eq!(rules.len(), 3);
+    let opts = CompressOptions {
+        rules,
+        ..Default::default()
+    };
+
+    let arc = dir.path().join("mixed.zip");
+    let cancel = CancelToken::new();
+    HyperEngine::compress(&arc, std::slice::from_ref(&input), &opts, &cancel, None).unwrap();
+
+    let (_, entries) = HyperEngine::list(&arc, Default::default(), None, false).unwrap();
+    let method_of = |suffix: &str| {
+        entries
+            .iter()
+            .find(|e| e.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing entry {suffix}"))
+            .method
+            .clone()
+    };
+    assert_eq!(method_of("app.log"), "Zstd");
+    assert_eq!(method_of("image.png"), "Stored");
+    // ZIP has no LZMA2 method: `.db=lzma2` maps to Zstd inside a ZIP archive.
+    assert_eq!(method_of("data.db"), "Zstd");
+
+    let out = dir.path().join("out");
+    let mut ex_opts = ExtractOptions::default();
+    ex_opts.security.max_compression_ratio = 1_000_000.0;
+    HyperEngine::extract(&arc, &out, &ex_opts, &cancel, None).unwrap();
+    assert_eq!(fs::read(out.join("src/logs/app.log")).unwrap(), log_data);
+    assert_eq!(fs::read(out.join("src/data.db")).unwrap(), db_data);
+    assert_eq!(fs::read(out.join("src/image.png")).unwrap(), png_data);
+}
+
+#[test]
+fn sevenz_mixed_strategy_rules_use_per_group_and_per_entry_codecs() {
+    use hyperzip_core::strategy::parse_rules;
+    use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
+    use std::collections::HashMap;
+
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("src");
+    fs::create_dir_all(&input).unwrap();
+    let log_data = b"log line\n".repeat(4000);
+    let db_data = b"database row;".repeat(4000);
+    let txt_data = b"notes and words\n".repeat(3000);
+    let png_data: Vec<u8> = (0..48 * 1024)
+        .map(|i| ((i * 7919 + (i >> 3) * 31 + (i >> 9)) & 0xff) as u8)
+        .collect();
+    fs::write(input.join("app.log"), &log_data).unwrap();
+    fs::write(input.join("data.db"), &db_data).unwrap();
+    fs::write(input.join("notes.txt"), &txt_data).unwrap();
+    fs::write(input.join("image.png"), &png_data).unwrap();
+
+    let rules = parse_rules("*.log = store\n*.png = store\n*.db = lzma2:9").unwrap();
+    let cancel = CancelToken::new();
+
+    // 1) Solid mode: files are grouped into solid folders per resolved plan.
+    let solid_arc = dir.path().join("mixed_solid.7z");
+    let opts = CompressOptions {
+        rules: rules.clone(),
+        solid_type_cluster: true,
+        ..Default::default()
+    };
+    HyperEngine::compress(
+        &solid_arc,
+        std::slice::from_ref(&input),
+        &opts,
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let reader =
+        ArchiveReader::new(fs::File::open(&solid_arc).unwrap(), Password::empty()).unwrap();
+    let archive = reader.archive();
+    let mut method_by_name: HashMap<String, Vec<u8>> = HashMap::new();
+    for (idx, f) in archive.files.iter().enumerate() {
+        if !f.has_stream {
+            continue;
+        }
+        let block_idx = archive.stream_map.file_block_index[idx].unwrap();
+        let block = &archive.blocks[block_idx];
+        let coder = block.ordered_coder_iter().next().unwrap().1;
+        method_by_name.insert(f.name().to_string(), coder.encoder_method_id().to_vec());
+    }
+    let method_id = |suffix: &str| {
+        method_by_name
+            .iter()
+            .find(|(k, _)| k.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing entry {suffix}"))
+            .1
+            .clone()
+    };
+    assert_eq!(method_id("app.log"), EncoderMethod::ID_COPY.to_vec());
+    assert_eq!(method_id("image.png"), EncoderMethod::ID_COPY.to_vec());
+    assert_eq!(method_id("data.db"), EncoderMethod::ID_LZMA2.to_vec());
+    // Unmatched files keep the archive-wide default (auto -> LZMA2).
+    assert_eq!(method_id("notes.txt"), EncoderMethod::ID_LZMA2.to_vec());
+
+    // 2) Non-solid mode: each entry gets its own encoder switching.
+    let flat_arc = dir.path().join("mixed_flat.7z");
+    let flat_rules = parse_rules("*.log = zstd:3\n*.png = store\n*.db = bzip2").unwrap();
+    let flat_opts = CompressOptions {
+        rules: flat_rules,
+        solid_type_cluster: false,
+        ..Default::default()
+    };
+    HyperEngine::compress(
+        &flat_arc,
+        std::slice::from_ref(&input),
+        &flat_opts,
+        &cancel,
+        None,
+    )
+    .unwrap();
+    let reader = ArchiveReader::new(fs::File::open(&flat_arc).unwrap(), Password::empty()).unwrap();
+    let archive = reader.archive();
+    let mut flat_methods: HashMap<String, Vec<u8>> = HashMap::new();
+    for (idx, f) in archive.files.iter().enumerate() {
+        if !f.has_stream {
+            continue;
+        }
+        let block_idx = archive.stream_map.file_block_index[idx].unwrap();
+        let block = &archive.blocks[block_idx];
+        let coder = block.ordered_coder_iter().next().unwrap().1;
+        flat_methods.insert(f.name().to_string(), coder.encoder_method_id().to_vec());
+    }
+    let flat_id = |suffix: &str| {
+        flat_methods
+            .iter()
+            .find(|(k, _)| k.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing entry {suffix}"))
+            .1
+            .clone()
+    };
+    assert_eq!(flat_id("app.log"), EncoderMethod::ID_ZSTD.to_vec());
+    assert_eq!(flat_id("image.png"), EncoderMethod::ID_COPY.to_vec());
+    assert_eq!(flat_id("data.db"), EncoderMethod::ID_BZIP2.to_vec());
+    assert_eq!(flat_id("notes.txt"), EncoderMethod::ID_LZMA2.to_vec());
+
+    // Roundtrip extraction of the mixed solid archive.
+    let out = dir.path().join("out7z");
+    let mut ex_opts = ExtractOptions::default();
+    ex_opts.security.max_compression_ratio = 1_000_000.0;
+    HyperEngine::extract(&solid_arc, &out, &ex_opts, &cancel, None).unwrap();
+    assert_eq!(fs::read(out.join("src/app.log")).unwrap(), log_data);
+    assert_eq!(fs::read(out.join("src/data.db")).unwrap(), db_data);
+    assert_eq!(fs::read(out.join("src/notes.txt")).unwrap(), txt_data);
+    assert_eq!(fs::read(out.join("src/image.png")).unwrap(), png_data);
 }

@@ -6,8 +6,8 @@ use hyperzip_win::cpu::CoreMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// All supported archive & disk image formats (PRD Section 4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,21 +52,62 @@ pub enum ArchiveFormat {
 }
 
 impl ArchiveFormat {
+    /// Whether the backend that handles this format is compiled into the current build.
+    ///
+    /// Format backends are compiled conditionally (see the crate feature table), so a
+    /// minimal build must not claim it can read a format it has no backend for.
+    pub fn is_enabled(self) -> bool {
+        match self {
+            Self::Zip | Self::SevenZ | Self::Sfx => true,
+            #[cfg(feature = "format-tar")]
+            Self::Tar
+            | Self::TarGz
+            | Self::TarZst
+            | Self::TarXz
+            | Self::TarBz2
+            | Self::TarBr
+            | Self::TarLz4
+            | Self::Gz
+            | Self::Zst
+            | Self::Xz
+            | Self::Bz2
+            | Self::Br
+            | Self::Lz4 => true,
+            #[cfg(feature = "format-readonly")]
+            Self::Rar | Self::Cab | Self::Ar | Self::Deb | Self::Rpm | Self::Cpio | Self::Lzh => {
+                true
+            }
+            #[cfg(feature = "format-images")]
+            Self::Iso | Self::Wim | Self::Dmg | Self::Vhd | Self::Vhdx => true,
+            #[cfg(feature = "format-installers")]
+            Self::Msi | Self::Nsis | Self::Inno => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// Detect format primarily from file extension (supporting compound `.tar.*` extensions),
     /// with magic-byte sniffing fallback (including ISO/UDF descriptors & PE SFX payloads).
     pub fn detect(path: &Path) -> Option<Self> {
         if let Some(fmt) = Self::from_path_extension(path) {
-            return Some(fmt);
+            if fmt.is_enabled() {
+                return Some(fmt);
+            }
         }
         // Fallback to magic-byte sniffing if file exists
         if let Ok(mut f) = std::fs::File::open(path) {
-            use std::io::{Read, Seek, SeekFrom};
+            use std::io::Read;
+            #[cfg(feature = "format-images")]
+            use std::io::{Seek, SeekFrom};
             let mut buf = [0u8; 512];
             if let Ok(n) = f.read(&mut buf) {
                 if let Some(fmt) = Self::from_magic(&buf[..n]) {
-                    return Some(fmt);
+                    if fmt.is_enabled() {
+                        return Some(fmt);
+                    }
                 }
                 // Probe ISO 9660 / UDF Volume Descriptor at sector 16 (offset 32768)
+                #[cfg(feature = "format-images")]
                 if f.seek(SeekFrom::Start(32768)).is_ok() {
                     let mut iso_hdr = [0u8; 6];
                     if f.read_exact(&mut iso_hdr).is_ok()
@@ -78,15 +119,23 @@ impl ArchiveFormat {
                         return Some(Self::Iso);
                     }
                 }
-                // Probe PE executable (MZ) for embedded 7z/RAR/ZIP SFX payload
+                // Probe PE executable (MZ) for embedded 7z/RAR/ZIP SFX payload.
+                // HyperZip-generated SFX carry an explicit manifest trailer and must be
+                // recognized before heuristic NSIS/Inno marker scans (a payload archive
+                // may itself contain NSIS/Inno installer files or marker strings).
                 if n >= 2 && &buf[0..2] == b"MZ" {
+                    if crate::sfx::SfxManifest::from_path(path).is_some() {
+                        return Some(Self::Sfx);
+                    }
+                    #[cfg(feature = "format-installers")]
                     if crate::formats::installer::detect_nsis_payload(path).is_some() {
                         return Some(Self::Nsis);
                     }
+                    #[cfg(feature = "format-installers")]
                     if crate::formats::installer::detect_inno_payload(path).is_some() {
                         return Some(Self::Inno);
                     }
-                    if crate::formats::installer::detect_sfx_payload(path).is_some() {
+                    if crate::formats::sfx_archive::detect_sfx_payload(path).is_some() {
                         return Some(Self::Sfx);
                     }
                 }
@@ -473,7 +522,7 @@ pub struct ArchiveInfo {
 }
 
 /// Compression presets (PRD Section 4.2.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum CompressionPreset {
     /// Zstd Lv 1-3 (maximum speed)
@@ -488,7 +537,7 @@ pub enum CompressionPreset {
 }
 
 /// Compression codec choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodecChoice {
     #[default]
@@ -565,6 +614,25 @@ pub struct CompressOptions {
     /// single-frame Zstd for strict third-party ZIP+Zstd readers that only decode one frame.
     #[serde(default = "default_true")]
     pub zip_mt_zstd: bool,
+    /// Zstd custom dictionary for many similar small files (`.tar.zst` / `.zst`):
+    /// auto-sample inputs, train a dictionary, and embed it in the archive so extraction
+    /// detects it automatically without extra flags.
+    #[serde(default)]
+    pub zstd_dict: bool,
+    /// Maximum trained Zstd dictionary size in bytes (`None` = 110 KiB; clamped 1..=110 KiB).
+    #[serde(default)]
+    pub zstd_dict_max_size: Option<u32>,
+    /// `.tar` / `.tar.*` hard-link deduplication: hash inputs with BLAKE3 and store
+    /// byte-identical files after the first one as TAR hard links to the first copy,
+    /// so duplicate content is only written once while extraction still yields every file.
+    #[serde(default)]
+    pub tar_hardlink_dedup: bool,
+    /// Extension / path based mixed compression strategy rules
+    /// (e.g. `*.log = zstd:ultra`, `*.png = store`, `*.db = lzma2`).
+    /// Evaluated last-match-wins and override the archive-wide codec and Smart Store
+    /// for matched files. Honoured by `.zip` and `.7z` archives.
+    #[serde(default)]
+    pub rules: Vec<crate::strategy::CompressRule>,
 }
 
 fn default_true() -> bool {
@@ -594,7 +662,44 @@ impl Default for CompressOptions {
             exclude_patterns: Vec::new(),
             respect_gitignore: false,
             zip_mt_zstd: true,
+            zstd_dict: false,
+            zstd_dict_max_size: None,
+            tar_hardlink_dedup: false,
+            rules: Vec::new(),
         }
+    }
+}
+
+/// MSI Feature-based component filter. Features are resolved through the MSI
+/// `Feature` / `Feature_Parent` / `FeatureComponents` tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MsiFeatureFilter {
+    /// Feature identifiers to include (empty = all features except excluded ones).
+    pub include: Vec<String>,
+    /// Feature identifiers to exclude.
+    pub exclude: Vec<String>,
+    /// Also include child features of every included feature (default `true`).
+    pub include_children: bool,
+    /// Also exclude child features of every excluded feature (default `true`).
+    pub exclude_children: bool,
+}
+
+impl Default for MsiFeatureFilter {
+    fn default() -> Self {
+        Self {
+            include: Vec::new(),
+            exclude: Vec::new(),
+            include_children: true,
+            exclude_children: true,
+        }
+    }
+}
+
+impl MsiFeatureFilter {
+    /// Whether the filter restricts anything at all.
+    pub fn is_active(&self) -> bool {
+        !self.include.is_empty() || !self.exclude.is_empty()
     }
 }
 
@@ -625,6 +730,18 @@ pub struct ExtractOptions {
     pub threads: Option<usize>,
     /// P/E hybrid core scheduling mode.
     pub core_mode: CoreMode,
+    /// Optional MSI Feature filter (select or exclude components by Feature list).
+    #[serde(default)]
+    pub msi_features: Option<MsiFeatureFilter>,
+    /// Optional MSI patch package (`.msp`) applied to the MSI before extraction.
+    #[serde(default)]
+    pub msi_patch: Option<PathBuf>,
+    /// Optional MSI transform files (`.mst`) applied in order before extraction.
+    #[serde(default)]
+    pub msi_transforms: Vec<PathBuf>,
+    /// Base MSI used when extracting a standalone `.msp` patch or applying a `.mst`.
+    #[serde(default)]
+    pub msi_base: Option<PathBuf>,
 }
 
 /// Strategy when an extracted file would overwrite an existing file on disk.
@@ -710,6 +827,10 @@ impl Default for ExtractOptions {
             selected_entries: Vec::new(),
             threads: None,
             core_mode: CoreMode::All,
+            msi_features: None,
+            msi_patch: None,
+            msi_transforms: Vec::new(),
+            msi_base: None,
         }
     }
 }
@@ -735,25 +856,177 @@ pub struct ProgressEvent {
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 
-/// Thread-safe cooperative cancellation token.
-#[derive(Debug, Clone, Default)]
+/// Thread-safe cooperative cancellation, pause/resume, and live CPU core-mode token.
+#[derive(Debug, Clone)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pause_state: Arc<(Mutex<bool>, Condvar)>,
+    core_mode: Arc<AtomicU8>,
+    core_mode_explicit: Arc<AtomicBool>,
+    worker_threads: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII guard that unregisters the current worker thread from a [`CancelToken`] on drop.
+pub struct ThreadControlGuard<'a> {
+    token: &'a CancelToken,
+    tid: u32,
+}
+
+impl Drop for ThreadControlGuard<'_> {
+    fn drop(&mut self) {
+        self.token.unregister_thread_id(self.tid);
+    }
 }
 
 impl CancelToken {
     pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_state: Arc::new((Mutex::new(false), Condvar::new())),
+            core_mode: Arc::new(AtomicU8::new(CoreMode::All.to_u8())),
+            core_mode_explicit: Arc::new(AtomicBool::new(false)),
+            worker_threads: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
+        // Wake up any paused worker thread immediately so it can abort cleanly.
+        self.set_paused(false);
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        if let Ok(mut guard) = self.pause_state.0.lock() {
+            *guard = paused;
+            if !paused {
+                self.pause_state.1.notify_all();
+            }
+        } else {
+            self.pause_state.1.notify_all();
+        }
+    }
+
+    pub fn pause(&self) {
+        self.set_paused(true);
+    }
+
+    pub fn resume(&self) {
+        self.set_paused(false);
+    }
+
+    /// Toggle pause state and return the new `paused` boolean.
+    pub fn toggle_pause(&self) -> bool {
+        let next = !self.is_paused();
+        self.set_paused(next);
+        next
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Block the calling worker thread while paused, returning `Err(Cancelled)` if cancelled.
+    pub fn wait_if_paused(&self) -> crate::HyperResult<()> {
+        if self.is_cancelled() {
+            return Err(crate::HyperError::Cancelled);
+        }
+        if !self.is_paused() {
+            return Ok(());
+        }
+        if let Ok(mut guard) = self.pause_state.0.lock() {
+            while (*guard || self.is_paused()) && !self.is_cancelled() {
+                let res = self
+                    .pause_state
+                    .1
+                    .wait_timeout(guard, std::time::Duration::from_millis(100));
+                match res {
+                    Ok((g, _)) => guard = g,
+                    Err(poisoned) => guard = poisoned.into_inner().0,
+                }
+            }
+        } else {
+            while self.is_paused() && !self.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if self.is_cancelled() {
+            Err(crate::HyperError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Set the initial core mode only if the user hasn't explicitly overridden it yet.
+    pub fn init_core_mode(&self, mode: CoreMode) {
+        if !self.core_mode_explicit.load(Ordering::Acquire) {
+            self.core_mode.store(mode.to_u8(), Ordering::Release);
+        }
+    }
+
+    /// Return the currently active core scheduling mode for this task.
+    pub fn core_mode(&self) -> CoreMode {
+        CoreMode::from_u8(self.core_mode.load(Ordering::Acquire))
+    }
+
+    /// Dynamically switch the CPU core mode for this task and immediately update all
+    /// registered active worker threads (including Rayon pool workers).
+    pub fn set_core_mode(&self, mode: CoreMode, topo: &hyperzip_win::cpu::CpuTopology) {
+        self.core_mode_explicit.store(true, Ordering::Release);
+        self.core_mode.store(mode.to_u8(), Ordering::Release);
+        let tids: Vec<u32> = self
+            .worker_threads
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for tid in tids {
+            hyperzip_win::cpu::apply_thread_core_mode_by_id(tid, mode, topo);
+        }
+    }
+
+    /// Register the current OS thread so subsequent [`Self::set_core_mode`] calls
+    /// update its affinity immediately, and apply the task's current core mode right now.
+    pub fn register_current_thread(&self, topo: &hyperzip_win::cpu::CpuTopology) -> u32 {
+        let tid = hyperzip_win::cpu::current_thread_id();
+        if tid != 0 {
+            if let Ok(mut guard) = self.worker_threads.lock() {
+                if !guard.contains(&tid) {
+                    guard.push(tid);
+                }
+            }
+        }
+        hyperzip_win::cpu::apply_current_thread_core_mode(self.core_mode(), topo);
+        tid
+    }
+
+    /// Register the current worker thread and return a guard that unregisters it on drop.
+    pub fn thread_registration_guard(
+        &self,
+        topo: &hyperzip_win::cpu::CpuTopology,
+    ) -> ThreadControlGuard<'_> {
+        let tid = self.register_current_thread(topo);
+        ThreadControlGuard { token: self, tid }
+    }
+
+    fn unregister_thread_id(&self, tid: u32) {
+        if tid == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.worker_threads.lock() {
+            guard.retain(|&t| t != tid);
+        }
     }
 
     /// Shared flag handle for engines that poll cancellation through an `AtomicBool`.
@@ -762,11 +1035,7 @@ impl CancelToken {
     }
 
     pub fn check(&self) -> crate::HyperResult<()> {
-        if self.is_cancelled() {
-            Err(crate::HyperError::Cancelled)
-        } else {
-            Ok(())
-        }
+        self.wait_if_paused()
     }
 }
 

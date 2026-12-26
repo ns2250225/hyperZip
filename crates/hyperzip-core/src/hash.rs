@@ -2,7 +2,7 @@
 //! and `.sha256` / `.blake3` manifest export & verification (PRD Section 4.3.3).
 
 use crate::error::{HyperError, HyperResult};
-use crate::types::CancelToken;
+use crate::types::{CancelToken, ProgressCallback};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -30,20 +30,16 @@ impl HashAlgorithm {
     }
 }
 
-/// Compute the 国密 SM3 digest of a byte slice.
+/// Compute the 国密 SM3 digest of a byte slice (AVX2 fast path when available).
 pub fn sm3_hex(data: &[u8]) -> String {
-    use sm3::Digest;
-    let mut h = sm3::Sm3::new();
-    h.update(data);
-    hex::encode(h.finalize())
+    crate::sm3_fast::FastSm3::digest_hex(data)
 }
 
 /// Stream the 国密 SM3 digest of a file (constant memory, cancellation aware).
 pub fn sm3_file_hex(path: &Path, cancel: Option<&CancelToken>) -> HyperResult<String> {
-    use sm3::Digest;
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut h = sm3::Sm3::new();
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(path)?);
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut h = crate::sm3_fast::FastSm3::new();
     loop {
         if let Some(c) = cancel {
             c.check()?;
@@ -120,23 +116,191 @@ pub fn compute_bytes_hashes(data: &[u8]) -> FileHashes {
     }
 }
 
+/// Compute only the requested `algo` for a file on disk using a 4 MiB streaming
+/// buffer (with `rayon` parallelism for BLAKE3), avoiding the cost of computing
+/// unused algorithms, and emitting throttled progress updates.
+pub fn compute_file_single_hash(
+    path: &Path,
+    algo: HashAlgorithm,
+    cancel: Option<&CancelToken>,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<String> {
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let start = std::time::Instant::now();
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut processed = 0u64;
+
+    let mut reader = BufReader::with_capacity(CHUNK_SIZE, file);
+    let mut buf = vec![0u8; CHUNK_SIZE];
+
+    match algo {
+        HashAlgorithm::Blake3 => {
+            let topo = cancel.map(|_| hyperzip_win::cpu::detect_cpu_topology());
+            let _thread_guard = cancel
+                .zip(topo.as_ref())
+                .map(|(c, t)| c.thread_registration_guard(t));
+            let pool = cancel.and_then(|c| {
+                crate::scheduler::build_hybrid_thread_pool_with_control(None, c.core_mode(), c).ok()
+            });
+            let mut h = blake3::Hasher::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &buf[..n];
+                if n >= 256 * 1024 {
+                    if let Some(ref p) = pool {
+                        p.install(|| h.update_rayon(chunk));
+                    } else {
+                        h.update_rayon(chunk);
+                    }
+                } else {
+                    h.update(chunk);
+                }
+                processed = processed.saturating_add(n as u64);
+                crate::progress::emit_streaming_progress(
+                    progress,
+                    &mut last_emit,
+                    "hash",
+                    &label,
+                    0,
+                    1,
+                    processed,
+                    size,
+                    start,
+                );
+            }
+            Ok(h.finalize().to_hex().to_string())
+        }
+        HashAlgorithm::Sha256 => {
+            let mut h = Sha256::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                processed = processed.saturating_add(n as u64);
+                crate::progress::emit_streaming_progress(
+                    progress,
+                    &mut last_emit,
+                    "hash",
+                    &label,
+                    0,
+                    1,
+                    processed,
+                    size,
+                    start,
+                );
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+        HashAlgorithm::Crc32 => {
+            let mut h = crc32fast::Hasher::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                processed = processed.saturating_add(n as u64);
+                crate::progress::emit_streaming_progress(
+                    progress,
+                    &mut last_emit,
+                    "hash",
+                    &label,
+                    0,
+                    1,
+                    processed,
+                    size,
+                    start,
+                );
+            }
+            Ok(format!("{:08x}", h.finalize()))
+        }
+        HashAlgorithm::Sm3 => {
+            let mut h = crate::sm3_fast::FastSm3::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                processed = processed.saturating_add(n as u64);
+                crate::progress::emit_streaming_progress(
+                    progress,
+                    &mut last_emit,
+                    "hash",
+                    &label,
+                    0,
+                    1,
+                    processed,
+                    size,
+                    start,
+                );
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+    }
+}
+
 /// Compute BLAKE3, SHA-256, CRC32, and SM3 for a file on disk using safe,
 /// bounded-memory streaming (4 MiB chunks) with parallel hasher updates via `rayon`.
 /// Avoids `unsafe` memory mapping so concurrent external truncation cannot cause UB.
 pub fn compute_file_hashes(path: &Path, cancel: Option<&CancelToken>) -> HyperResult<FileHashes> {
+    compute_file_hashes_with_progress(path, cancel, None)
+}
+
+/// Same as [`compute_file_hashes`], with optional throttled streaming progress.
+pub fn compute_file_hashes_with_progress(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<FileHashes> {
     const CHUNK_SIZE: usize = 4 * 1024 * 1024;
     let file = File::open(path)?;
     let size = file.metadata()?.len();
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let start = std::time::Instant::now();
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut processed = 0u64;
+
+    let topo = cancel.map(|_| hyperzip_win::cpu::detect_cpu_topology());
+    let _thread_guard = cancel
+        .zip(topo.as_ref())
+        .map(|(c, t)| c.thread_registration_guard(t));
+    let pool = cancel.and_then(|c| {
+        crate::scheduler::build_hybrid_thread_pool_with_control(None, c.core_mode(), c).ok()
+    });
 
     let mut reader = BufReader::with_capacity(CHUNK_SIZE, file);
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut b3 = blake3::Hasher::new();
     let mut sha = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
-    let mut sm3 = {
-        use sm3::Digest;
-        sm3::Sm3::new()
-    };
+    let mut sm3 = crate::sm3_fast::FastSm3::new();
 
     loop {
         if let Some(c) = cancel {
@@ -148,45 +312,57 @@ pub fn compute_file_hashes(path: &Path, cancel: Option<&CancelToken>) -> HyperRe
         }
         let chunk = &buf[..n];
         if n >= 256 * 1024 {
-            rayon::join(
-                || {
-                    b3.update_rayon(chunk);
-                },
-                || {
-                    rayon::join(
-                        || {
-                            sha.update(chunk);
-                        },
-                        || {
-                            rayon::join(
-                                || {
-                                    crc.update(chunk);
-                                },
-                                || {
-                                    use sm3::Digest;
-                                    sm3.update(chunk);
-                                },
-                            )
-                        },
-                    )
-                },
-            );
+            let mut run = || {
+                rayon::join(
+                    || {
+                        b3.update_rayon(chunk);
+                    },
+                    || {
+                        rayon::join(
+                            || {
+                                sha.update(chunk);
+                            },
+                            || {
+                                rayon::join(
+                                    || {
+                                        crc.update(chunk);
+                                    },
+                                    || {
+                                        sm3.update(chunk);
+                                    },
+                                )
+                            },
+                        )
+                    },
+                );
+            };
+            if let Some(ref p) = pool {
+                p.install(run);
+            } else {
+                run();
+            }
         } else {
             b3.update(chunk);
             sha.update(chunk);
             crc.update(chunk);
-            {
-                use sm3::Digest;
-                sm3.update(chunk);
-            }
+            sm3.update(chunk);
         }
+        processed = processed.saturating_add(n as u64);
+        crate::progress::emit_streaming_progress(
+            progress,
+            &mut last_emit,
+            "hash",
+            &label,
+            0,
+            1,
+            processed,
+            size,
+            start,
+        );
     }
 
     let crc_val = crc.finalize();
-    let sm3_val = {
-        use sm3::Digest;
-        hex::encode(sm3.finalize())
-    };
+    let sm3_val = hex::encode(sm3.finalize());
     Ok(FileHashes {
         path: path.to_path_buf(),
         size,
@@ -207,10 +383,17 @@ pub fn compute_file_hash(
 ) -> HyperResult<String> {
     const CHUNK_SIZE: usize = 4 * 1024 * 1024;
     let file = File::open(path)?;
+    let topo = cancel.map(|_| hyperzip_win::cpu::detect_cpu_topology());
+    let _thread_guard = cancel
+        .zip(topo.as_ref())
+        .map(|(c, t)| c.thread_registration_guard(t));
     let mut reader = BufReader::with_capacity(CHUNK_SIZE, file);
     let mut buf = vec![0u8; CHUNK_SIZE];
     match algo {
         HashAlgorithm::Blake3 => {
+            let pool = cancel.and_then(|c| {
+                crate::scheduler::build_hybrid_thread_pool_with_control(None, c.core_mode(), c).ok()
+            });
             let mut h = blake3::Hasher::new();
             loop {
                 if let Some(c) = cancel {
@@ -222,7 +405,13 @@ pub fn compute_file_hash(
                 }
                 let chunk = &buf[..n];
                 if n >= 256 * 1024 {
-                    h.update_rayon(chunk);
+                    if let Some(ref p) = pool {
+                        p.install(|| {
+                            h.update_rayon(chunk);
+                        });
+                    } else {
+                        h.update_rayon(chunk);
+                    }
                 } else {
                     h.update(chunk);
                 }

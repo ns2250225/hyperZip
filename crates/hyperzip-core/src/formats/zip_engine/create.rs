@@ -618,7 +618,7 @@ pub(super) fn compress_single_zip_chunk(
     } else {
         None
     };
-    let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+    let (method, level) = resolve_zip_method(opts, &item.disk_path, &item.archive_path, sample);
 
     let (dos_time, dos_date) = zip_datetime_to_dos(dt);
     let crc32 = crc32fast::hash(&raw_data);
@@ -878,7 +878,7 @@ pub(super) fn write_mt_zstd_stream(
     let mut src = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
     let n_chunks = item.size.div_ceil(MT_ZSTD_CHUNK_BYTES as u64).max(1) as usize;
     let workers = (threads as usize).clamp(1, 8).min(n_chunks).max(1);
-    let pool = build_hybrid_thread_pool(Some(workers), core_mode)?;
+    let pool = build_hybrid_thread_pool_with_control(Some(workers), core_mode, cancel)?;
     let lv = level.clamp(1, 22) as i32;
 
     let mut crc = crc32fast::Hasher::new();
@@ -966,7 +966,7 @@ pub(super) fn write_mt_deflate_stream(
     let mut src = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
     let n_chunks = item.size.div_ceil(MT_DEFLATE_CHUNK_BYTES as u64).max(1) as usize;
     let workers = (threads as usize).clamp(1, 8).min(n_chunks).max(1);
-    let pool = build_hybrid_thread_pool(Some(workers), core_mode)?;
+    let pool = build_hybrid_thread_pool_with_control(Some(workers), core_mode, cancel)?;
     let lv = level.clamp(1, 9) as u32;
 
     let mut crc = crc32fast::Hasher::new();
@@ -1086,7 +1086,7 @@ pub fn create_zip(
 
     let file_count = files.iter().filter(|f| !f.is_dir).count();
     let parallel_pool = if file_count >= 4 {
-        build_hybrid_thread_pool(opts.threads, opts.core_mode).ok()
+        build_hybrid_thread_pool_with_control(opts.threads, opts.core_mode, cancel).ok()
     } else {
         None
     };
@@ -1169,7 +1169,7 @@ pub fn create_zip(
         } else {
             None
         };
-        let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+        let (method, level) = resolve_zip_method(opts, &item.disk_path, &item.archive_path, sample);
 
         let mt_zstd_eligible = opts.zip_mt_zstd
             && method == CompressionMethod::Zstd
@@ -1493,7 +1493,7 @@ fn create_zip_encrypted(
         } else {
             None
         };
-        let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+        let (method, level) = resolve_zip_method(opts, &item.disk_path, &item.archive_path, sample);
 
         let mut fopts = zip::write::FileOptions::<'_, zip::write::ExtendedFileOptions>::default()
             .compression_method(method)

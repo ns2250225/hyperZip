@@ -1,14 +1,41 @@
 //! Archive format backends and Smart Extract root analysis.
+//!
+//! Individual format families are compiled conditionally so embedders can build a
+//! minimal engine (see the crate-level feature table).
 
+#[cfg(feature = "format-images")]
+pub mod diskfs;
+#[cfg(feature = "format-images")]
+pub(crate) mod dmg_udif;
+#[doc(hidden)]
+pub mod fuzz_api;
+#[cfg(feature = "format-installers")]
+pub(crate) mod inno_crypto;
+#[cfg(feature = "format-installers")]
+pub(crate) mod inno_slices;
+#[cfg(feature = "format-installers")]
 pub(crate) mod inno_tree;
+#[cfg(feature = "format-installers")]
 pub mod installer;
+#[cfg(feature = "format-images")]
+pub(crate) mod lzfse;
+#[cfg(feature = "format-installers")]
 pub(crate) mod msi;
+#[cfg(feature = "format-installers")]
 pub(crate) mod nsis_tree;
+#[cfg(feature = "format-readonly")]
 pub mod readonly_archives;
+#[cfg(feature = "format-images")]
 pub mod readonly_images;
 pub mod sevenz_engine;
+pub mod sfx_archive;
+#[cfg(feature = "format-tar")]
 pub mod tar_stream;
+#[cfg(feature = "format-images")]
 pub mod udf;
+#[cfg(feature = "format-images")]
+pub(crate) mod virtual_disk;
+#[cfg(feature = "format-images")]
 pub mod wim;
 pub mod zip_engine;
 

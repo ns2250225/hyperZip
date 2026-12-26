@@ -26,14 +26,19 @@ pub struct InputFile {
     pub is_dir: bool,
 }
 
+/// Whether an extension (lower-case, without dot) is a pre-compressed / high-entropy type
+/// that gains negligible compression and should be stored.
+pub fn is_incompressible_extension(ext: &str) -> bool {
+    INCOMPRESSIBLE_EXTENSIONS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(ext))
+}
+
 /// Decide whether a file should automatically switch to `Store` (Smart Store).
 /// Checks extension, magic header bytes, and Shannon entropy of a 4KB sample.
 pub fn should_smart_store(path: &Path, sample: Option<&[u8]>) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if INCOMPRESSIBLE_EXTENSIONS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(ext))
-        {
+        if is_incompressible_extension(ext) {
             return true;
         }
     }

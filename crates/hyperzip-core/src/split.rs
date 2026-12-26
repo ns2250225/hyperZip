@@ -113,39 +113,54 @@ pub fn split_file(
     Ok(volumes)
 }
 
-/// Discover all contiguous volumes belonging to `first_volume`:
-/// - Numeric split sets: `foo.zip.001`, `foo.zip.002`, ...
-/// - RAR5 modern sets: `foo.part1.rar`, `foo.part2.rar`, ... (or zero-padded `part01.rar`, `part001.rar`)
-/// - RAR legacy sets: `foo.rar`, `foo.r00`, `foo.r01`, ...
-pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
-    let name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) => n,
-        None => return vec![path.to_path_buf()],
-    };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+/// Matched split-volume naming scheme for a path.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+enum SplitPattern {
+    /// `<base>.001`, `<base>.002`, ...
+    Numeric {
+        base: String,
+        pad: usize,
+        current: usize,
+    },
+    /// `<base>.part1.rar` / `<base>.part01.rar` / ...
+    RarPart {
+        base: String,
+        pad: usize,
+        current: usize,
+    },
+    /// Legacy RAR `<base>.rar`, `<base>.r00`, `<base>.r01`, ...
+    RarLegacy {
+        base: String,
+        current: Option<usize>,
+    },
+    /// Legacy split ZIP `<base>.z01`, `<base>.z02`, ..., `<base>.zip` (final part).
+    ZipSpanned {
+        base: String,
+        current: Option<usize>,
+    },
+}
+
+fn parse_split_pattern(path: &Path) -> Option<SplitPattern> {
+    let name = path.file_name()?.to_str()?;
     let lower = name.to_ascii_lowercase();
 
-    // 1. Match `<base>.001` .. `<base>.9999`
+    // 1. `<base>.001` .. `<base>.9999`
     if let Some(dot) = name.rfind('.') {
         let suffix = &name[dot + 1..];
-        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
-            let base = &name[..dot];
-            let mut list = Vec::new();
-            for i in 1..=9999 {
-                let candidate = parent.join(format!("{base}.{i:03}"));
-                if candidate.exists() {
-                    list.push(candidate);
-                } else {
-                    break;
-                }
-            }
-            if !list.is_empty() {
-                return list;
+        if suffix.len() >= 3 && suffix.len() <= 4 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            let current = suffix.parse::<usize>().ok()?;
+            if current >= 1 {
+                return Some(SplitPattern::Numeric {
+                    base: name[..dot].to_string(),
+                    pad: suffix.len(),
+                    current,
+                });
             }
         }
     }
 
-    // 2. Match RAR5 `<base>.part1.rar`, `<base>.part01.rar`, `<base>.part001.rar`, ...
+    // 2. RAR5 `<base>.part1.rar` / `<base>.part01.rar` / ...
     if lower.ends_with(".rar") {
         let without_rar = &name[..name.len() - 4];
         if let Some(dot) = without_rar.rfind('.') {
@@ -153,51 +168,171 @@ pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
             let tag_lower = tag.to_ascii_lowercase();
             if let Some(digits) = tag_lower.strip_prefix("part") {
                 if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-                    let base = &without_rar[..dot];
-                    let pad = digits.len();
-                    let mut list = Vec::new();
-                    for i in 1..=9999 {
-                        let candidate = if pad > 1 {
-                            parent.join(format!("{base}.part{i:0pad$}.rar"))
-                        } else {
-                            parent.join(format!("{base}.part{i}.rar"))
-                        };
-                        if candidate.exists() {
-                            list.push(candidate);
-                        } else {
-                            break;
+                    if let Ok(current) = digits.parse::<usize>() {
+                        if current >= 1 {
+                            return Some(SplitPattern::RarPart {
+                                base: without_rar[..dot].to_string(),
+                                pad: digits.len(),
+                                current,
+                            });
                         }
-                    }
-                    if !list.is_empty() {
-                        return list;
                     }
                 }
             }
         }
+        // legacy `<base>.rar`
+        return Some(SplitPattern::RarLegacy {
+            base: name[..name.len() - 4].to_string(),
+            current: None,
+        });
+    }
 
-        // 3. Match legacy RAR `<base>.rar`, `<base>.r00`, `<base>.r01`, ...
-        let base = &name[..name.len() - 4];
-        let r00 = parent.join(format!("{base}.r00"));
-        if r00.exists() {
-            let mut list = vec![path.to_path_buf()];
-            for i in 0..=99 {
-                let candidate = parent.join(format!("{base}.r{i:02}"));
+    // 3. Legacy RAR `<base>.r00`, `<base>.r01`, ...
+    if let Some(dot) = lower.rfind('.') {
+        let ext = &lower[dot + 1..];
+        if ext.len() == 3 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
+            return Some(SplitPattern::RarLegacy {
+                base: name[..dot].to_string(),
+                current: ext[1..].parse::<usize>().ok(),
+            });
+        }
+    }
+
+    // 4. Split ZIP `<base>.z01`, `<base>.z02`, ...
+    if let Some(dot) = lower.rfind('.') {
+        let ext = &lower[dot + 1..];
+        if ext.len() == 3 && ext.starts_with('z') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
+            return Some(SplitPattern::ZipSpanned {
+                base: name[..dot].to_string(),
+                current: ext[1..].parse::<usize>().ok(),
+            });
+        }
+        if lower == "zip" || ext.is_empty() {
+            // handled below for `.zip` when sibling `.z01` exists
+        }
+    }
+    if lower.ends_with(".zip") {
+        return Some(SplitPattern::ZipSpanned {
+            base: name[..name.len() - 4].to_string(),
+            current: None,
+        });
+    }
+
+    None
+}
+
+fn collect_present_indices(parent: &Path, prefix: &str, digits: usize, min: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let prefix_lower = prefix.to_ascii_lowercase();
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if let Some(rest) = fname.strip_prefix(&prefix_lower) {
+                if rest.len() == digits && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        if n >= min {
+                            out.push(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn zero_padded(prefix: &str, idx: usize, pad: usize, suffix: &str) -> String {
+    format!("{prefix}{idx:0pad$}{suffix}")
+}
+
+fn missing_volume_io(
+    missing: &Path,
+    expected_part: usize,
+    max_part: usize,
+    origin: &Path,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "missing split volume '{}' (expected part {expected_part}/{max_part} of {})",
+            missing.display(),
+            origin.display()
+        ),
+    )
+}
+
+fn missing_volume_io_plain(missing: &Path, origin: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "missing split volume '{}' (part of {})",
+            missing.display(),
+            origin.display()
+        ),
+    )
+}
+
+/// Discover all contiguous volumes belonging to `first_volume`:
+/// - Numeric split sets: `foo.zip.001`, `foo.zip.002`, ...
+/// - RAR5 modern sets: `foo.part1.rar`, `foo.part2.rar`, ... (or zero-padded `part01.rar`, `part001.rar`)
+/// - RAR legacy sets: `foo.rar`, `foo.r00`, `foo.r01`, ...
+/// - ZIP spanned sets: `foo.z01`, `foo.z02`, ..., `foo.zip`
+pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
+    let Some(pattern) = parse_split_pattern(path) else {
+        return vec![path.to_path_buf()];
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+
+    match pattern {
+        SplitPattern::Numeric { base, pad, .. } => {
+            let mut list = Vec::new();
+            for i in 1..=9999 {
+                let candidate = parent.join(zero_padded(&format!("{base}."), i, pad, ""));
                 if candidate.exists() {
                     list.push(candidate);
                 } else {
                     break;
                 }
             }
-            return list;
+            if list.is_empty() {
+                vec![path.to_path_buf()]
+            } else {
+                list
+            }
         }
-    }
-
-    // 4. Match if user opened `.r00` directly
-    if let Some(dot) = lower.rfind('.') {
-        let ext = &lower[dot + 1..];
-        if ext.len() == 3 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
-            let base = &name[..dot];
+        SplitPattern::RarPart { base, pad, .. } => {
+            let mut list = Vec::new();
+            for i in 1..=9999 {
+                let candidate = parent.join(format!(
+                    "{}.rar",
+                    zero_padded(&format!("{base}.part"), i, pad, "")
+                ));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            if list.is_empty() {
+                vec![path.to_path_buf()]
+            } else {
+                list
+            }
+        }
+        SplitPattern::RarLegacy { base, .. } => {
             let first = parent.join(format!("{base}.rar"));
+            let has_r00 = parent.join(format!("{base}.r00")).exists();
+            if !has_r00
+                && first.exists()
+                && matches!(
+                    parse_split_pattern(path),
+                    Some(SplitPattern::RarLegacy { current: None, .. })
+                )
+            {
+                return vec![path.to_path_buf()];
+            }
             let mut list = Vec::new();
             if first.exists() {
                 list.push(first);
@@ -210,13 +345,30 @@ pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
                     break;
                 }
             }
-            if !list.is_empty() {
-                return list;
+            if list.is_empty() {
+                vec![path.to_path_buf()]
+            } else {
+                list
             }
         }
+        SplitPattern::ZipSpanned { base, .. } => {
+            let mut zvols = Vec::new();
+            for i in 1..=99 {
+                let candidate = parent.join(format!("{base}.z{i:02}"));
+                if candidate.exists() {
+                    zvols.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            if zvols.is_empty() {
+                return vec![path.to_path_buf()];
+            }
+            let final_zip = parent.join(format!("{base}.zip"));
+            zvols.push(final_zip);
+            zvols
+        }
     }
-
-    vec![path.to_path_buf()]
 }
 
 /// Recombine numbered volumes back into a single file.
@@ -265,128 +417,217 @@ struct VolumeSegment {
 }
 
 /// Discover all contiguous volumes belonging to `first_volume`, returning an
-/// error with `"missing split volume '<expected_path>'"` if a numbering gap is
-/// detected (e.g. `.001` and `.003` exist, so `.002` is missing).
+/// error naming the exact missing file (inside single quotes) when a numbering
+/// gap is detected:
+/// - `<base>.001` .. `<base>.NNN`
+/// - RAR5 `<base>.part1.rar` / `<base>.part01.rar`
+/// - Legacy RAR `<base>.rar`, `<base>.r00`, `<base>.r01`, ...
+/// - Spanned ZIP `<base>.z01`, `<base>.z02`, ..., `<base>.zip`
 pub fn discover_volumes_checked(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) => n,
-        None => return Ok(vec![path.to_path_buf()]),
+    let Some(pattern) = parse_split_pattern(path) else {
+        return Ok(vec![path.to_path_buf()]);
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let lower = name.to_ascii_lowercase();
 
-    // 1. Check `<base>.001` .. `<base>.9999` for gaps
-    if let Some(dot) = name.rfind('.') {
-        let suffix = &name[dot + 1..];
-        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
-            let base = &name[..dot];
-            let mut present_indices: Vec<usize> = Vec::new();
+    match pattern {
+        SplitPattern::Numeric { base, pad, .. } => {
+            let present = collect_present_indices(parent, &format!("{base}."), pad, 1);
+            let Some(&max_idx) = present.iter().max() else {
+                return Ok(vec![path.to_path_buf()]);
+            };
+            let mut list = Vec::with_capacity(max_idx);
+            for i in 1..=max_idx {
+                let candidate = parent.join(zero_padded(&format!("{base}."), i, pad, ""));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    return Err(missing_volume_io(&candidate, i, max_idx, path));
+                }
+            }
+            Ok(list)
+        }
+        SplitPattern::RarPart { base, pad, .. } => {
+            let prefix = format!("{base}.part");
+            let mut present: Vec<usize> = Vec::new();
             if let Ok(rd) = std::fs::read_dir(parent) {
-                let prefix = format!("{base}.").to_ascii_lowercase();
+                let prefix_lower = prefix.to_ascii_lowercase();
                 for entry in rd.flatten() {
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    let fname_lower = fname.to_ascii_lowercase();
-                    if let Some(rest) = fname_lower.strip_prefix(&prefix) {
-                        if rest.len() == 3 && rest.chars().all(|c| c.is_ascii_digit()) {
+                    let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if let Some(rest) = fname_lower
+                        .strip_prefix(&prefix_lower)
+                        .and_then(|s| s.strip_suffix(".rar"))
+                    {
+                        if rest.len() == pad && rest.chars().all(|c| c.is_ascii_digit()) {
                             if let Ok(n) = rest.parse::<usize>() {
                                 if n >= 1 {
-                                    present_indices.push(n);
+                                    present.push(n);
                                 }
                             }
                         }
                     }
                 }
             }
-            if let Some(&max_idx) = present_indices.iter().max() {
-                let mut list = Vec::with_capacity(max_idx);
-                for i in 1..=max_idx {
-                    let candidate = parent.join(format!("{base}.{i:03}"));
+            let Some(&max_idx) = present.iter().max() else {
+                return Ok(vec![path.to_path_buf()]);
+            };
+            let mut list = Vec::with_capacity(max_idx);
+            for i in 1..=max_idx {
+                let candidate = parent.join(format!("{}.rar", zero_padded(&prefix, i, pad, "")));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    return Err(missing_volume_io(&candidate, i, max_idx, path));
+                }
+            }
+            Ok(list)
+        }
+        SplitPattern::RarLegacy { base, current } => {
+            let first = parent.join(format!("{base}.rar"));
+            let r_present = collect_present_indices(parent, &format!("{base}.r"), 2, 0);
+            if r_present.is_empty() && current.is_none() {
+                // Plain single-file RAR (no legacy companions).
+                return Ok(vec![path.to_path_buf()]);
+            }
+            if !first.exists() {
+                return Err(missing_volume_io_plain(&first, path));
+            }
+            let mut list = vec![first];
+            if let Some(&max_idx) = r_present.iter().max() {
+                for i in 0..=max_idx {
+                    let candidate = parent.join(format!("{base}.r{i:02}"));
                     if candidate.exists() {
                         list.push(candidate);
                     } else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!(
-                                "missing split volume '{}' (expected part {i}/{max_idx} of {})",
-                                candidate.display(),
-                                path.display()
-                            ),
-                        ));
+                        return Err(missing_volume_io(&candidate, i + 1, max_idx + 1, path));
                     }
                 }
-                return Ok(list);
             }
+            Ok(list)
+        }
+        SplitPattern::ZipSpanned { base, .. } => {
+            let z_present = collect_present_indices(parent, &format!("{base}.z"), 2, 1);
+            if z_present.is_empty() {
+                return Ok(vec![path.to_path_buf()]);
+            }
+            let final_zip = parent.join(format!("{base}.zip"));
+            let max_idx = *z_present.iter().max().unwrap();
+            let mut list = Vec::with_capacity(max_idx + 1);
+            for i in 1..=max_idx {
+                let candidate = parent.join(format!("{base}.z{i:02}"));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    return Err(missing_volume_io(&candidate, i, max_idx, path));
+                }
+            }
+            if !final_zip.exists() {
+                return Err(missing_volume_io_plain(&final_zip, path));
+            }
+            list.push(final_zip);
+            Ok(list)
         }
     }
+}
 
-    // 2. Check RAR5 `<base>.part1.rar`, `<base>.part01.rar`, ... for gaps
-    if lower.ends_with(".rar") {
-        let without_rar = &name[..name.len() - 4];
-        if let Some(dot) = without_rar.rfind('.') {
-            let tag_lower = without_rar[dot + 1..].to_ascii_lowercase();
-            if let Some(digits) = tag_lower.strip_prefix("part") {
-                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-                    let base = &without_rar[..dot];
-                    let pad = digits.len();
-                    let mut present_indices: Vec<usize> = Vec::new();
-                    if let Ok(rd) = std::fs::read_dir(parent) {
-                        let prefix = format!("{base}.part").to_ascii_lowercase();
-                        for entry in rd.flatten() {
-                            let fname_lower =
-                                entry.file_name().to_string_lossy().to_ascii_lowercase();
-                            if let Some(rest) = fname_lower
-                                .strip_prefix(&prefix)
-                                .and_then(|s| s.strip_suffix(".rar"))
-                            {
-                                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                                    if let Ok(n) = rest.parse::<usize>() {
-                                        if n >= 1 {
-                                            present_indices.push(n);
-                                        }
-                                    }
+/// Best-effort candidate path for the next (potentially missing) volume in the
+/// same split set as `path`. Used to turn generic "could not open next volume"
+/// backend errors into a concrete missing filename.
+pub fn next_split_volume_candidate(path: &Path) -> Option<PathBuf> {
+    let pattern = parse_split_pattern(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    match pattern {
+        SplitPattern::Numeric { base, pad, .. } => {
+            let present = collect_present_indices(parent, &format!("{base}."), pad, 1);
+            let next = present.iter().max().copied().unwrap_or(1) + 1;
+            Some(parent.join(zero_padded(&format!("{base}."), next, pad, "")))
+        }
+        SplitPattern::RarPart { base, pad, .. } => {
+            let prefix = format!("{base}.part");
+            let mut present: Vec<usize> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                let prefix_lower = prefix.to_ascii_lowercase();
+                for entry in rd.flatten() {
+                    let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if let Some(rest) = fname_lower
+                        .strip_prefix(&prefix_lower)
+                        .and_then(|s| s.strip_suffix(".rar"))
+                    {
+                        if rest.len() == pad && rest.chars().all(|c| c.is_ascii_digit()) {
+                            if let Ok(n) = rest.parse::<usize>() {
+                                if n >= 1 {
+                                    present.push(n);
                                 }
                             }
                         }
                     }
-                    if let Some(&max_idx) = present_indices.iter().max() {
-                        let mut list = Vec::with_capacity(max_idx);
-                        for i in 1..=max_idx {
-                            let candidate = if pad > 1 {
-                                parent.join(format!("{base}.part{i:0pad$}.rar"))
-                            } else {
-                                parent.join(format!("{base}.part{i}.rar"))
-                            };
-                            if candidate.exists() {
-                                list.push(candidate);
-                            } else {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::NotFound,
-                                    format!(
-                                        "missing split volume '{}' (expected part {i}/{max_idx} of {})",
-                                        candidate.display(),
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                        }
-                        return Ok(list);
-                    }
+                }
+            }
+            let next = present.iter().max().copied().unwrap_or(1) + 1;
+            Some(parent.join(format!("{}.rar", zero_padded(&prefix, next, pad, ""))))
+        }
+        SplitPattern::RarLegacy { base, current } => {
+            let present = collect_present_indices(parent, &format!("{base}.r"), 2, 0);
+            let next = present
+                .iter()
+                .max()
+                .copied()
+                .map(|m| m + 1)
+                .or_else(|| current.map(|c| c + 1))
+                .unwrap_or(0);
+            Some(parent.join(format!("{base}.r{next:02}")))
+        }
+        SplitPattern::ZipSpanned { base, .. } => {
+            let present = collect_present_indices(parent, &format!("{base}.z"), 2, 1);
+            if let Some(&max_idx) = present.iter().max() {
+                Some(parent.join(format!("{base}.z{:02}", max_idx + 1)))
+            } else {
+                Some(parent.join(format!("{base}.zip")))
+            }
+        }
+    }
+}
+
+/// Delete an archive together with every split volume belonging to its set.
+///
+/// Returns the number of files actually removed. Missing files are ignored;
+/// the first real removal error (e.g. access denied / file in use) is returned.
+pub fn delete_archive_and_volumes(path: &Path) -> io::Result<usize> {
+    let volumes = discover_volumes(path);
+    let mut removed = 0usize;
+    let mut first_err: Option<io::Error> = None;
+    for vol in &volumes {
+        match std::fs::remove_file(vol) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
         }
     }
-
-    Ok(discover_volumes(path))
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if removed == 0 {
+        // Path did not exist in any discovered set; surface a normal NotFound.
+        return std::fs::remove_file(path).map(|_| 1usize);
+    }
+    Ok(removed)
 }
 
 impl MultiVolumeReader {
     pub fn open(first_or_any_volume: &Path) -> io::Result<Self> {
         let paths = discover_volumes_checked(first_or_any_volume)?;
+        let is_multi_volume = paths.len() > 1;
         let mut volumes = Vec::with_capacity(paths.len());
         let mut offset = 0u64;
         for p in &paths {
             let len = match std::fs::metadata(p) {
                 Ok(m) => m.len(),
+                Err(e) if !is_multi_volume => {
+                    return Err(e);
+                }
                 Err(e) => {
                     return Err(io::Error::new(
                         e.kind(),

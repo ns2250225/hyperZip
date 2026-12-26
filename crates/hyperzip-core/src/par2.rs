@@ -14,12 +14,16 @@ mod md5;
 mod packet;
 mod parse;
 mod repair;
+mod util;
 mod verify;
+
+#[cfg(feature = "par2-gpu")]
+pub mod gf16_gpu;
 
 pub use create::{create_par2, Par2CreateOptions, Par2CreateReport, Par2CreatedFile};
 pub use parse::{default_par2_path, has_par2_set};
-pub use repair::{repair_par2, Par2RepairReport, Par2RestoredFile};
-pub use verify::{verify_par2, Par2VerifyFile, Par2VerifyReport};
+pub use repair::{repair_par2, repair_par2_with_gpu, Par2RepairReport, Par2RestoredFile};
+pub use verify::{verify_par2, verify_par2_with_progress, Par2VerifyFile, Par2VerifyReport};
 
 #[cfg(test)]
 mod tests;

@@ -1,14 +1,15 @@
-#[cfg(windows)]
-use super::create::{GPU_MIN_RECOVERY_BLOCKS, GPU_MIN_TOTAL_BYTES, GPU_MIN_WORK};
-#[cfg(windows)]
-use super::gf::{fill_factor_table, GfTables, FACTOR_TABLE_U32S};
 use super::gf::{gf_factor, gf_tables, input_constants, invert_gf_matrix, xor_mul_slice};
+#[cfg(all(windows, feature = "par2-gpu"))]
+use super::gf::{GfTables, FACTOR_TABLE_U32S};
 use super::md5::md5_file;
 use super::parse::load_par2_set;
+use super::util::Par2Progress;
+#[cfg(all(windows, feature = "par2-gpu"))]
+use super::util::{append_factor_table, gpu_eligible};
 use super::verify::analyze_set;
 use crate::error::{HyperError, HyperResult};
 use crate::security::{sanitize_archive_path, SecurityPolicy};
-use crate::types::{CancelToken, ProgressCallback, ProgressEvent};
+use crate::types::{CancelToken, ProgressCallback};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -60,32 +61,10 @@ fn backup_existing(path: &Path) -> HyperResult<Option<PathBuf>> {
     )))
 }
 
-fn emit_repair_event(
-    progress: Option<&ProgressCallback>,
-    current_item: String,
-    done: usize,
-    total: usize,
-    slice_size: u64,
-) {
-    let Some(cb) = progress else { return };
-    cb(ProgressEvent {
-        stage: "par2-repair".to_string(),
-        current_item,
-        processed_entries: done,
-        total_entries: total,
-        processed_bytes: (done as u64).saturating_mul(slice_size),
-        total_bytes: (total as u64).saturating_mul(slice_size),
-        speed_bytes_per_sec: 0.0,
-        percent: done as f32 / total.max(1) as f32 * 100.0,
-        current_volume: 0,
-        total_volumes: 0,
-    });
-}
-
-#[cfg(windows)]
+#[cfg(all(windows, feature = "par2-gpu"))]
 #[allow(clippy::too_many_arguments)]
 fn submit_rhs_gpu_chunk(
-    acc: &mut hyperzip_win::gf16_gpu::Gf16Accumulator<'_>,
+    acc: &mut crate::par2::gf16_gpu::Gf16Accumulator<'_>,
     chunk_buf: &[u8],
     chunk_count: usize,
     chunk_global: &[usize],
@@ -98,24 +77,22 @@ fn submit_rhs_gpu_chunk(
     total_slices: usize,
     slice_size: u64,
     slice_usize: usize,
-    progress: Option<&ProgressCallback>,
+    reporter: &Par2Progress<'_>,
 ) -> HyperResult<bool> {
     tables.clear();
     for &gi in chunk_global {
         let c = constants[gi];
         for &e in exponents {
             let factor = gf_factor(c, e, t);
-            fill_factor_table(factor, t, tmp);
-            tables.extend_from_slice(&tmp[..]);
+            append_factor_table(factor, t, tmp, tables);
         }
     }
+    let processed_bytes = (processed as u64).saturating_mul(slice_size);
     let mut tick = || {
-        emit_repair_event(
-            progress,
+        reporter.emit(
             format!("{processed}/{total_slices} slices (GPU)"),
             processed,
-            total_slices,
-            slice_size,
+            processed_bytes,
         );
     };
     match acc.submit(
@@ -125,12 +102,10 @@ fn submit_rhs_gpu_chunk(
         &mut tick,
     ) {
         Ok(()) => {
-            emit_repair_event(
-                progress,
+            reporter.emit(
                 format!("{processed}/{total_slices} slices (GPU)"),
                 processed,
-                total_slices,
-                slice_size,
+                processed_bytes,
             );
             Ok(true)
         }
@@ -138,7 +113,7 @@ fn submit_rhs_gpu_chunk(
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "par2-gpu"))]
 #[allow(clippy::too_many_arguments)]
 fn try_build_rhs_gpu(
     files: &[super::verify::FileAnalysis],
@@ -149,23 +124,19 @@ fn try_build_rhs_gpu(
     slice_size: u64,
     slice_usize: usize,
     constants: &[u16],
+    #[allow(unused_variables)] gpu_preference: &str,
     t: &GfTables,
     cancel: &CancelToken,
     progress: Option<&ProgressCallback>,
 ) -> HyperResult<Option<Vec<Vec<u8>>>> {
-    use hyperzip_win::gf16_gpu::Gf16Gpu;
+    use crate::par2::gf16_gpu::Gf16Gpu;
     let n = exponents.len();
     let total_bytes: u64 = files.iter().map(|f| f.info.length).sum();
     let present = global_of
         .iter()
         .filter(|g| !missing_set.contains(g))
         .count();
-    let work = present as u128 * n as u128 * (slice_size / 2) as u128;
-    if n == 0
-        || total_bytes < GPU_MIN_TOTAL_BYTES
-        || n < GPU_MIN_RECOVERY_BLOCKS
-        || work < GPU_MIN_WORK
-    {
+    if !gpu_eligible(total_bytes, n, present, slice_size, gpu_preference) {
         return Ok(None);
     }
     if init_rows.len() != n || init_rows.iter().any(|r| r.len() != slice_usize) {
@@ -175,7 +146,7 @@ fn try_build_rhs_gpu(
     for row in init_rows {
         init.extend_from_slice(row);
     }
-    let mut gpu = match Gf16Gpu::new() {
+    let mut gpu = match Gf16Gpu::new_with_preference(gpu_preference) {
         Ok(g) => g,
         Err(_) => return Ok(None),
     };
@@ -201,6 +172,12 @@ fn try_build_rhs_gpu(
         })
         .collect();
     let total_slices = global_of.len();
+    let reporter = Par2Progress::new(
+        progress,
+        "par2-repair",
+        total_slices,
+        (total_slices as u64).saturating_mul(slice_size),
+    );
     for (gi, &(fi, si)) in global_of.iter().enumerate() {
         cancel.check()?;
         processed += 1;
@@ -238,7 +215,7 @@ fn try_build_rhs_gpu(
                 total_slices,
                 slice_size,
                 slice_usize,
-                progress,
+                &reporter,
             )?;
             if !ok {
                 return Ok(None);
@@ -262,20 +239,19 @@ fn try_build_rhs_gpu(
             total_slices,
             slice_size,
             slice_usize,
-            progress,
+            &reporter,
         )?;
         if !ok {
             return Ok(None);
         }
     }
     let done = total_slices;
+    let done_bytes = (done as u64).saturating_mul(slice_size);
     let mut tick = || {
-        emit_repair_event(
-            progress,
+        reporter.emit(
             format!("{done}/{total_slices} slices (GPU)"),
             done,
-            total_slices,
-            slice_size,
+            done_bytes,
         );
     };
     let out = match acc.finish(&mut tick) {
@@ -286,38 +262,35 @@ fn try_build_rhs_gpu(
         return Ok(None);
     }
     let rows: Vec<Vec<u8>> = out.chunks_exact(slice_usize).map(|c| c.to_vec()).collect();
-    emit_repair_event(
-        progress,
+    reporter.emit(
         format!("{done}/{total_slices} slices (GPU)"),
         done,
-        total_slices,
-        slice_size,
+        done_bytes,
     );
     Ok(Some(rows))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "par2-gpu"))]
+#[allow(clippy::too_many_arguments)]
 fn try_solve_gpu(
     rhs: &[Vec<u8>],
     inv: &[Vec<u16>],
     slice_size: u64,
     slice_usize: usize,
+    #[allow(unused_variables)] gpu_preference: &str,
     t: &GfTables,
     cancel: &CancelToken,
     progress: Option<&ProgressCallback>,
 ) -> HyperResult<Option<Vec<Vec<u8>>>> {
-    use hyperzip_win::gf16_gpu::Gf16Gpu;
+    use crate::par2::gf16_gpu::Gf16Gpu;
     let n = rhs.len();
-    let work = n as u128 * n as u128 * (slice_size / 2) as u128;
-    if n == 0
-        || inv.len() != n
-        || n < GPU_MIN_RECOVERY_BLOCKS
-        || work < GPU_MIN_WORK
+    if inv.len() != n
         || rhs.iter().any(|r| r.len() != slice_usize)
+        || !gpu_eligible(u64::MAX, n, n, slice_size, gpu_preference)
     {
         return Ok(None);
     }
-    let mut gpu = match Gf16Gpu::new() {
+    let mut gpu = match Gf16Gpu::new_with_preference(gpu_preference) {
         Ok(g) => g,
         Err(_) => return Ok(None),
     };
@@ -329,6 +302,12 @@ fn try_solve_gpu(
     let mut chunk_buf = vec![0u8; cap * slice_usize];
     let mut tables: Vec<u32> = Vec::new();
     let mut tmp = [0u32; FACTOR_TABLE_U32S];
+    let reporter = Par2Progress::new(
+        progress,
+        "par2-repair",
+        n,
+        (n as u64).saturating_mul(slice_size),
+    );
     let mut start = 0usize;
     while start < n {
         cancel.check()?;
@@ -340,19 +319,13 @@ fn try_solve_gpu(
         for src in 0..cnt {
             let r = start + src;
             for row in inv.iter().take(n) {
-                fill_factor_table(row[r], t, &mut tmp);
-                tables.extend_from_slice(&tmp);
+                append_factor_table(row[r], t, &mut tmp, &mut tables);
             }
         }
         let done = start + cnt;
+        let done_bytes = (done as u64).saturating_mul(slice_size);
         let mut tick = || {
-            emit_repair_event(
-                progress,
-                format!("solving {done}/{n} slices (GPU)"),
-                done,
-                n,
-                slice_size,
-            );
+            reporter.emit(format!("solving {done}/{n} slices (GPU)"), done, done_bytes);
         };
         if acc
             .submit(&chunk_buf[..cnt * slice_usize], cnt, &tables, &mut tick)
@@ -362,14 +335,9 @@ fn try_solve_gpu(
         }
         start += cnt;
     }
+    let done_bytes = (n as u64).saturating_mul(slice_size);
     let mut tick = || {
-        emit_repair_event(
-            progress,
-            format!("solving {n}/{n} slices (GPU)"),
-            n,
-            n,
-            slice_size,
-        );
+        reporter.emit(format!("solving {n}/{n} slices (GPU)"), n, done_bytes);
     };
     let out = match acc.finish(&mut tick) {
         Ok(o) => o,
@@ -379,17 +347,11 @@ fn try_solve_gpu(
         return Ok(None);
     }
     let rows: Vec<Vec<u8>> = out.chunks_exact(slice_usize).map(|c| c.to_vec()).collect();
-    emit_repair_event(
-        progress,
-        format!("solving {n}/{n} slices (GPU)"),
-        n,
-        n,
-        slice_size,
-    );
+    reporter.emit(format!("solving {n}/{n} slices (GPU)"), n, done_bytes);
     Ok(Some(rows))
 }
 
-/// Repair damaged or missing files in a PAR2 set.
+/// Repair damaged or missing files in a PAR2 set using the default high-performance GPU.
 ///
 /// When `output_dir` is `None`, files are restored in place next to the `.par2`
 /// file; any damaged original is preserved as `<name>.1`, `<name>.2`, ...
@@ -400,14 +362,26 @@ pub fn repair_par2(
     cancel: &CancelToken,
     progress: Option<&ProgressCallback>,
 ) -> HyperResult<Par2RepairReport> {
+    repair_par2_with_gpu(par2_path, output_dir, "high-performance", cancel, progress)
+}
+
+/// Repair damaged or missing files in a PAR2 set honoring `gpu_preference`
+/// (`"high-performance"`, `"low-power"`, `"cpu"`, or `"luid:<hex>"`).
+pub fn repair_par2_with_gpu(
+    par2_path: &Path,
+    output_dir: Option<&Path>,
+    #[allow(unused_variables)] gpu_preference: &str,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<Par2RepairReport> {
     let start = Instant::now();
-    let set = load_par2_set(par2_path)?;
+    let set = load_par2_set(par2_path, cancel)?;
     let base_dir = par2_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let analysis = analyze_set(&set, &base_dir)?;
+    let analysis = analyze_set(&set, &base_dir, cancel, progress)?;
     let total_files = analysis.files.len();
     let already_complete = analysis.files.iter().all(|f| f.complete());
     if already_complete {
@@ -463,7 +437,7 @@ pub fn repair_par2(
     if need_slices > 0 {
         // RHS[r] = Recovery(e_r) XOR sum(present slice * C_j^e_r)
         let mut rhs: Vec<Vec<u8>> = exponents.iter().map(|e| set.recovery[e].clone()).collect();
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "par2-gpu"))]
         let gpu_rhs = try_build_rhs_gpu(
             &analysis.files,
             &missing_set,
@@ -473,11 +447,12 @@ pub fn repair_par2(
             slice_size,
             slice_usize,
             &constants,
+            gpu_preference,
             t,
             cancel,
             progress,
         )?;
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "par2-gpu")))]
         let gpu_rhs: Option<Vec<Vec<u8>>> = None;
         if let Some(gpu_rhs) = gpu_rhs {
             rhs = gpu_rhs;
@@ -493,6 +468,12 @@ pub fn repair_par2(
                     }
                 })
                 .collect();
+            let cpu_prog = Par2Progress::new(
+                progress,
+                "par2-repair",
+                total_slices,
+                (total_slices as u64).saturating_mul(slice_size),
+            );
             let mut buf = vec![0u8; slice_usize];
             for (global_idx, &(fi, si)) in global_of.iter().enumerate() {
                 cancel.check()?;
@@ -515,20 +496,11 @@ pub fn repair_par2(
                     let factor = gf_factor(c, exponents[r], t);
                     xor_mul_slice(row, &buf, factor, t);
                 }
-                if let Some(cb) = progress {
-                    cb(ProgressEvent {
-                        stage: "par2-repair".to_string(),
-                        current_item: format!("{}/{} slices", global_idx + 1, total_slices),
-                        processed_entries: global_idx + 1,
-                        total_entries: total_slices,
-                        processed_bytes: ((global_idx + 1) as u64).saturating_mul(slice_size),
-                        total_bytes: (total_slices as u64).saturating_mul(slice_size),
-                        speed_bytes_per_sec: 0.0,
-                        percent: (global_idx + 1) as f32 / total_slices.max(1) as f32 * 100.0,
-                        current_volume: 0,
-                        total_volumes: 0,
-                    });
-                }
+                cpu_prog.emit(
+                    format!("{}/{} slices", global_idx + 1, total_slices),
+                    global_idx + 1,
+                    ((global_idx + 1) as u64).saturating_mul(slice_size),
+                );
             }
             drop(handles);
         }
@@ -553,9 +525,18 @@ pub fn repair_par2(
                 "PAR2 recovery matrix is singular; recovery slices may be damaged".to_string(),
             )
         })?;
-        #[cfg(windows)]
-        let gpu_solved = try_solve_gpu(&rhs, &inv, slice_size, slice_usize, t, cancel, progress)?;
-        #[cfg(not(windows))]
+        #[cfg(all(windows, feature = "par2-gpu"))]
+        let gpu_solved = try_solve_gpu(
+            &rhs,
+            &inv,
+            slice_size,
+            slice_usize,
+            gpu_preference,
+            t,
+            cancel,
+            progress,
+        )?;
+        #[cfg(not(all(windows, feature = "par2-gpu")))]
         let gpu_solved: Option<Vec<Vec<u8>>> = None;
         if let Some(rows) = gpu_solved {
             for ((fi, si), slice) in missing.iter().copied().zip(rows) {

@@ -1,6 +1,8 @@
-use super::{collect_input_files_with_excludes, load_gitignore_patterns, HyperEngine};
+use super::{collect_input_files_for_options, HyperEngine};
 use crate::error::{HyperError, HyperResult};
-use crate::formats::{sevenz_engine, tar_stream, zip_engine};
+#[cfg(feature = "format-tar")]
+use crate::formats::tar_stream;
+use crate::formats::{sevenz_engine, zip_engine};
 use crate::par2::{self, default_par2_path};
 use crate::smart::InputFile;
 use crate::split;
@@ -18,6 +20,9 @@ pub struct CompressReport {
     pub volumes: Vec<PathBuf>,
     pub recovery_record: Option<PathBuf>,
     pub elapsed_ms: u64,
+    /// Size of the embedded Zstd custom dictionary in bytes (when trained & stored).
+    #[serde(default)]
+    pub zstd_dict_bytes: Option<u32>,
 }
 
 impl HyperEngine {
@@ -32,6 +37,9 @@ impl HyperEngine {
         progress: Option<&ProgressCallback>,
     ) -> HyperResult<CompressReport> {
         let start = std::time::Instant::now();
+        let topo = hyperzip_win::cpu::detect_cpu_topology();
+        cancel.init_core_mode(opts.core_mode);
+        let _thread_guard = cancel.thread_registration_guard(&topo);
         let format = opts
             .format
             .or_else(|| ArchiveFormat::from_path_extension(output_path))
@@ -43,27 +51,7 @@ impl HyperEngine {
             ));
         }
 
-        let mut merged_excludes = opts.exclude_patterns.clone();
-        if opts.respect_gitignore {
-            for input in inputs {
-                let root_dir = if input.is_dir() {
-                    Some(input.as_path())
-                } else {
-                    input.parent()
-                };
-                if let Some(dir) = root_dir {
-                    for pat in load_gitignore_patterns(dir) {
-                        if !merged_excludes.contains(&pat) {
-                            merged_excludes.push(pat);
-                        }
-                    }
-                }
-            }
-        }
-        let mut files = collect_input_files_with_excludes(inputs, &merged_excludes)?;
-        if opts.privacy_mode {
-            files.retain(|f| !crate::security::is_os_junk_file(&f.archive_path));
-        }
+        let files = collect_input_files_for_options(inputs, opts)?;
         let total_input_bytes: u64 = files.iter().map(|f| f.size).sum();
         let input_count = files.len();
 
@@ -74,6 +62,7 @@ impl HyperEngine {
             ArchiveFormat::SevenZ => {
                 sevenz_engine::create_7z(output_path, &files, opts, cancel, progress)?
             }
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::create_tar_or_stream(output_path, f, &files, opts, cancel, progress)?
             }
@@ -81,6 +70,23 @@ impl HyperEngine {
                 return Err(HyperError::ReadOnlyFormat(other.display_name().to_string()));
             }
         };
+
+        let zstd_dict_bytes =
+            if opts.zstd_dict && matches!(format, ArchiveFormat::TarZst | ArchiveFormat::Zst) {
+                #[cfg(feature = "format-tar")]
+                {
+                    crate::dict::embedded_dict_from_file(output_path)
+                        .ok()
+                        .flatten()
+                        .map(|d| d.len() as u32)
+                }
+                #[cfg(not(feature = "format-tar"))]
+                {
+                    None
+                }
+            } else {
+                None
+            };
 
         // Optional split volumes
         let volumes = if let Some(vol_size) = opts.split_volume_size {
@@ -133,6 +139,7 @@ impl HyperEngine {
             volumes,
             recovery_record,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            zstd_dict_bytes,
         })
     }
 
@@ -261,6 +268,7 @@ impl HyperEngine {
                 cancel,
                 create_prog.as_ref(),
             )?,
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::create_tar_or_stream(
                     output_path,
@@ -273,7 +281,6 @@ impl HyperEngine {
             }
             other => return Err(HyperError::ReadOnlyFormat(other.display_name().to_string())),
         };
-
         Ok(CompressReport {
             output_path: output_path.to_path_buf(),
             format: target_format,
@@ -283,6 +290,7 @@ impl HyperEngine {
             volumes: vec![output_path.to_path_buf()],
             recovery_record: None,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            zstd_dict_bytes: None,
         })
     }
 

@@ -9,10 +9,11 @@
 use crate::encoding::{decode_filename, detect_filenames_encoding, EncodingChoice};
 use crate::error::{HyperError, HyperResult};
 use crate::health::emit_health_progress;
-use crate::scheduler::build_hybrid_thread_pool;
+use crate::scheduler::{build_hybrid_thread_pool, build_hybrid_thread_pool_with_control};
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::smart::{should_smart_store, InputFile};
 use crate::split::MultiVolumeReader;
+use crate::strategy::{effective_level, preset_default_level, resolve_file_strategy, FileStrategy};
 use crate::types::{
     auto_rename_path_avoiding, ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CodecChoice,
     CompressOptions, CompressionPreset, CorruptEntryReport, ExtractOptions, ExtractReport,
@@ -59,8 +60,13 @@ fn fs_modified_to_zip_datetime(path: &Path) -> zip::DateTime {
 fn resolve_zip_method(
     opts: &CompressOptions,
     file_path: &Path,
+    archive_path: &str,
     sample: Option<&[u8]>,
 ) -> (CompressionMethod, Option<i64>) {
+    // Explicit per-file rules take precedence over the archive-wide codec and Smart Store.
+    if let Some(strategy) = resolve_file_strategy(opts, archive_path) {
+        return zip_method_for_strategy(&strategy);
+    }
     if opts.codec == CodecChoice::Store {
         return (CompressionMethod::Stored, None);
     }
@@ -101,6 +107,32 @@ fn resolve_zip_method(
                     Some(opts.level.unwrap_or(6) as i64),
                 ),
             }
+        }
+    }
+}
+
+/// Map a rule-resolved [`FileStrategy`] onto a ZIP compression method + level.
+/// ZIP has no LZMA/PPMd method, so those rules use Zstd at the requested tier.
+fn zip_method_for_strategy(strategy: &FileStrategy) -> (CompressionMethod, Option<i64>) {
+    match strategy.codec {
+        CodecChoice::Store => (CompressionMethod::Stored, None),
+        CodecChoice::Deflate => (
+            CompressionMethod::Deflated,
+            Some(effective_level(strategy).clamp(0, 9) as i64),
+        ),
+        CodecChoice::Zstd => (
+            CompressionMethod::Zstd,
+            Some(effective_level(strategy).clamp(1, 22) as i64),
+        ),
+        CodecChoice::BZip2 => (
+            CompressionMethod::Bzip2,
+            Some(effective_level(strategy).clamp(1, 9) as i64),
+        ),
+        CodecChoice::Lzma2 | CodecChoice::Lzma | CodecChoice::Ppmd | CodecChoice::Auto => {
+            let level = strategy
+                .level
+                .unwrap_or_else(|| preset_default_level(CodecChoice::Zstd, strategy.preset));
+            (CompressionMethod::Zstd, Some(level.clamp(1, 22) as i64))
         }
     }
 }

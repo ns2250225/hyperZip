@@ -1,10 +1,15 @@
 use super::{gather_candidate_passwords, HyperEngine};
 use crate::encoding::EncodingChoice;
 use crate::error::{HyperError, HyperResult};
-use crate::formats::{
-    installer, readonly_archives, readonly_images, resolve_smart_extract_dir, sevenz_engine,
-    tar_stream, zip_engine,
-};
+#[cfg(feature = "format-installers")]
+use crate::formats::installer;
+#[cfg(feature = "format-readonly")]
+use crate::formats::readonly_archives;
+#[cfg(feature = "format-images")]
+use crate::formats::readonly_images;
+#[cfg(feature = "format-tar")]
+use crate::formats::tar_stream;
+use crate::formats::{resolve_smart_extract_dir, sevenz_engine, sfx_archive, zip_engine};
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, ExtractOptions, ExtractReport,
     ProgressCallback, TestReport,
@@ -16,7 +21,7 @@ impl HyperEngine {
     /// Inspect an archive and return its metadata + entry listing across all 24 supported formats.
     pub fn list(
         archive_path: &Path,
-        encoding: EncodingChoice,
+        #[allow(unused_variables)] encoding: EncodingChoice,
         explicit_password: Option<&str>,
         use_vault: bool,
     ) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
@@ -27,27 +32,41 @@ impl HyperEngine {
         match format {
             ArchiveFormat::Zip => zip_engine::list_zip(archive_path, encoding),
             ArchiveFormat::SevenZ => sevenz_engine::list_7z(archive_path, &passwords),
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::list_tar_or_stream(archive_path, f, encoding)
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rar => readonly_archives::list_rar(archive_path, &passwords),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cab => readonly_archives::list_cab(archive_path),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Lzh => readonly_archives::list_lzh(archive_path, encoding),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Ar | ArchiveFormat::Deb => {
                 readonly_archives::list_ar_or_deb(archive_path, format)
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cpio => readonly_archives::list_cpio(archive_path),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rpm => readonly_archives::list_rpm(archive_path),
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Iso => readonly_images::list_iso(archive_path),
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Wim => readonly_images::list_wim(archive_path),
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Dmg => readonly_images::list_dmg(archive_path),
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Vhd | ArchiveFormat::Vhdx => {
                 readonly_images::list_vhd_or_vhdx(archive_path, format)
             }
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Msi => installer::list_msi(archive_path),
-            ArchiveFormat::Sfx => installer::list_sfx(archive_path, encoding, &passwords),
+            ArchiveFormat::Sfx => sfx_archive::list_sfx(archive_path, encoding, &passwords),
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Nsis => installer::list_nsis(archive_path),
-            ArchiveFormat::Inno => installer::list_inno(archive_path),
+            #[cfg(feature = "format-installers")]
+            ArchiveFormat::Inno => installer::list_inno_with_passwords(archive_path, &passwords),
             _ => Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         }
     }
@@ -108,6 +127,7 @@ impl HyperEngine {
                 cancel,
                 progress,
             )?,
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::extract_tar_or_stream(
                     archive_path,
@@ -118,6 +138,7 @@ impl HyperEngine {
                     progress,
                 )?
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rar => readonly_archives::extract_rar(
                 archive_path,
                 &effective_dest,
@@ -125,15 +146,19 @@ impl HyperEngine {
                 &passwords,
                 cancel,
             )?,
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cab => {
                 readonly_archives::extract_cab(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Lzh => {
                 readonly_archives::extract_lzh(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Ar | ArchiveFormat::Deb => {
                 readonly_archives::extract_ar_or_deb(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cpio => {
                 let f = std::fs::File::open(archive_path)?;
                 readonly_archives::extract_cpio_from_reader(
@@ -143,18 +168,23 @@ impl HyperEngine {
                     cancel,
                 )?
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rpm => {
                 readonly_archives::extract_rpm(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Iso => {
                 readonly_images::extract_iso(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Wim => {
                 readonly_images::extract_wim(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Dmg => {
                 readonly_images::extract_dmg(archive_path, &effective_dest, opts, cancel)?
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Vhd | ArchiveFormat::Vhdx => readonly_images::extract_vhd_or_vhdx(
                 archive_path,
                 format,
@@ -162,18 +192,25 @@ impl HyperEngine {
                 opts,
                 cancel,
             )?,
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Msi => {
                 installer::extract_msi(archive_path, &effective_dest, opts, cancel)?
             }
             ArchiveFormat::Sfx => {
-                installer::extract_sfx(archive_path, &effective_dest, opts, &passwords, cancel)?
+                sfx_archive::extract_sfx(archive_path, &effective_dest, opts, &passwords, cancel)?
             }
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Nsis => {
                 installer::extract_nsis(archive_path, &effective_dest, opts, cancel)?
             }
-            ArchiveFormat::Inno => {
-                installer::extract_inno(archive_path, &effective_dest, opts, cancel)?
-            }
+            #[cfg(feature = "format-installers")]
+            ArchiveFormat::Inno => installer::extract_inno_with_passwords(
+                archive_path,
+                &effective_dest,
+                opts,
+                &passwords,
+                cancel,
+            )?,
             _ => return Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         };
 
@@ -240,7 +277,7 @@ impl HyperEngine {
     pub fn read_entry_bytes(
         archive_path: &Path,
         entry: &ArchiveEntry,
-        encoding: EncodingChoice,
+        #[allow(unused_variables)] encoding: EncodingChoice,
         explicit_password: Option<&str>,
         use_vault: bool,
         max_bytes: usize,
@@ -256,6 +293,7 @@ impl HyperEngine {
             ArchiveFormat::SevenZ => {
                 sevenz_engine::read_7z_entry_bytes(archive_path, &entry.path, &passwords, max_bytes)
             }
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::read_tar_or_stream_entry_bytes(
                     archive_path,
@@ -265,24 +303,29 @@ impl HyperEngine {
                     max_bytes,
                 )
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rar => readonly_archives::read_rar_entry_bytes(
                 archive_path,
                 &entry.path,
                 &passwords,
                 max_bytes,
             ),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cab => {
                 readonly_archives::read_cab_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Lzh => readonly_archives::read_lzh_entry_bytes(
                 archive_path,
                 &entry.path,
                 encoding,
                 max_bytes,
             ),
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Ar | ArchiveFormat::Deb => {
                 readonly_archives::read_ar_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Cpio => {
                 let f = std::fs::File::open(archive_path)?;
                 readonly_archives::read_cpio_entry_bytes(
@@ -291,33 +334,44 @@ impl HyperEngine {
                     max_bytes,
                 )
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rpm => {
                 readonly_archives::read_rpm_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Iso => {
                 readonly_images::read_iso_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Wim => {
                 readonly_images::read_wim_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Dmg => {
                 readonly_images::read_dmg_entry_bytes(archive_path, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Vhd | ArchiveFormat::Vhdx => {
                 readonly_images::read_vhd_entry_bytes(archive_path, format, &entry.path, max_bytes)
             }
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Msi => {
                 installer::read_msi_entry_bytes(archive_path, &entry.path, max_bytes)
             }
             ArchiveFormat::Sfx => {
-                installer::read_sfx_entry_bytes(archive_path, entry, &passwords, max_bytes)
+                sfx_archive::read_sfx_entry_bytes(archive_path, entry, &passwords, max_bytes)
             }
+            #[cfg(feature = "format-installers")]
             ArchiveFormat::Nsis => {
                 installer::read_nsis_entry_bytes(archive_path, &entry.path, max_bytes)
             }
-            ArchiveFormat::Inno => {
-                installer::read_inno_entry_bytes(archive_path, &entry.path, max_bytes)
-            }
+            #[cfg(feature = "format-installers")]
+            ArchiveFormat::Inno => installer::read_inno_entry_bytes_with_passwords(
+                archive_path,
+                &entry.path,
+                max_bytes,
+                &passwords,
+            ),
             _ => Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         }
     }
@@ -350,9 +404,11 @@ impl HyperEngine {
             ArchiveFormat::SevenZ => {
                 sevenz_engine::test_7z(archive_path, opts, &passwords, cancel, None, None, None)
             }
+            #[cfg(feature = "format-tar")]
             f if tar_stream::is_tar_family(f) || tar_stream::is_single_stream_format(f) => {
                 tar_stream::test_tar_or_stream(archive_path, f, opts, cancel)
             }
+            #[cfg(feature = "format-readonly")]
             ArchiveFormat::Rar
             | ArchiveFormat::Cab
             | ArchiveFormat::Lzh
@@ -362,6 +418,10 @@ impl HyperEngine {
             | ArchiveFormat::Rpm => {
                 readonly_archives::test_readonly_archive(archive_path, format, opts, &passwords)
             }
+            ArchiveFormat::Sfx => {
+                sfx_archive::test_sfx(archive_path, opts, &passwords, cancel, None)
+            }
+            #[cfg(feature = "format-images")]
             ArchiveFormat::Iso
             | ArchiveFormat::Wim
             | ArchiveFormat::Dmg

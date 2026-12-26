@@ -274,7 +274,8 @@ fn modify_zip_rebuild(
             } else {
                 None
             };
-            let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+            let (method, level) =
+                resolve_zip_method(opts, &item.disk_path, &item.archive_path, sample);
             let mut fopts = SimpleFileOptions::default()
                 .compression_method(method)
                 .last_modified_time(if opts.privacy_mode {

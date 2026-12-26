@@ -8,7 +8,9 @@
 
 use crate::engine::{gather_candidate_passwords, CompressReport, HyperEngine};
 use crate::error::{HyperError, HyperResult};
-use crate::formats::{readonly_archives, sevenz_engine, smart_archive_stem};
+#[cfg(feature = "format-readonly")]
+use crate::formats::readonly_archives;
+use crate::formats::{sevenz_engine, smart_archive_stem};
 use crate::types::{
     ArchiveFormat, CancelToken, CompressOptions, ExtractOptions, ExtractReport, ProgressCallback,
     ProgressEvent,
@@ -549,6 +551,7 @@ fn probe_archive_password(archive: &Path, candidates: &[String]) -> Option<Strin
             }
             None
         }
+        #[cfg(feature = "format-readonly")]
         ArchiveFormat::Rar => {
             for pwd in candidates {
                 if readonly_archives::list_rar(archive, std::slice::from_ref(pwd)).is_ok() {

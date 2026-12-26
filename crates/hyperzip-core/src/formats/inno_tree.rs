@@ -1,11 +1,14 @@
 //! Inno Setup per-file directory tree reconstruction.
 //!
 //! Uses the pure-Rust `inno` parser for version-aware header and location tables,
-//! streaming extraction for Stored / Zlib / LZMA1 / LZMA2 payloads, and a native
-//! BZip2 chunk reader for legacy `Compression=bzip2` installers (including the
-//! CALL/JMP instruction and nested-zlib post-filters and checksum verification).
+//! supports password-protected installers (6.4+ PBKDF2-HMAC-SHA256 + XChaCha20 and
+//! legacy RC4), external `.bin` slices (validated / ordered / read across slice
+//! boundaries), and streams Stored / Zlib / BZip2 / LZMA1 / LZMA2 payloads with
+//! instruction-filter decoding and per-file checksum verification.
 
 use crate::error::{HyperError, HyperResult};
+use crate::formats::inno_crypto as crypto;
+use crate::formats::inno_slices::{self, ValidatedSlices};
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CorruptEntryReport, ExtractOptions,
@@ -13,16 +16,16 @@ use crate::types::{
 };
 use bzip2::read::BzDecoder;
 use inno::entry::file::FileFlags;
+use inno::entry::location::FileLocation;
+use inno::header::HeaderFlags;
 use inno::Inno;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
-/// Cap for one decompressed legacy BZip2 chunk prefix while seeking to a file offset.
-const INNO_MAX_BZIP2_CHUNK_PREFIX: u64 = 1024 * 1024 * 1024;
-
+#[allow(dead_code)]
 struct InnoRecord {
     index: usize,
     path: String,
@@ -30,7 +33,9 @@ struct InnoRecord {
     method: String,
     comment: String,
     encrypted: bool,
+    compression: String,
     is_bzip2: bool,
+    location: FileLocation,
 }
 
 struct InnoLayout {
@@ -39,6 +44,34 @@ struct InnoLayout {
     version: String,
     app_name: String,
     has_encrypted: bool,
+}
+
+struct InnoCryptoContext {
+    modern: bool,
+    key: Option<crypto::XKey>,
+    base_nonce: Option<crypto::XNonce>,
+    legacy_password: Option<String>,
+    use_sha1: bool,
+    unicode: bool,
+}
+
+impl InnoCryptoContext {
+    fn plaintext(modern: bool, use_sha1: bool, unicode: bool) -> Self {
+        Self {
+            modern,
+            key: None,
+            base_nonce: None,
+            legacy_password: None,
+            use_sha1,
+            unicode,
+        }
+    }
+}
+
+#[derive(Default)]
+struct InnoChunkCache {
+    key: Option<(u32, u32, u64, u64)>,
+    data: Vec<u8>,
 }
 
 /// Map an Inno `DestName` / directory target to a safe relative extraction path:
@@ -87,6 +120,9 @@ fn inno_rel_path(destination: &str, used: Option<&mut HashSet<String>>) -> Optio
         cleaned.push(seg);
     }
     let rel = cleaned.join("/");
+    if rel.is_empty() {
+        return None;
+    }
     let clean = sanitize_archive_path(&rel, Path::new(""), &Default::default())
         .ok()?
         .to_string_lossy()
@@ -165,7 +201,7 @@ fn build_inno_layout(inno: &Inno<io::BufReader<File>>) -> InnoLayout {
         if file.flags().contains(FileFlags::DONT_COPY) {
             continue;
         }
-        let Some(location) = inno.file_locations().get(file.location() as usize) else {
+        let Some(location) = inno.file_locations().get(file.location() as usize).copied() else {
             continue;
         };
         let Some(dest) = file.destination() else {
@@ -186,12 +222,13 @@ fn build_inno_layout(inno: &Inno<io::BufReader<File>>) -> InnoLayout {
         let chunk = location.chunk();
         let encrypted = chunk.is_encrypted();
         has_encrypted |= encrypted;
-        let is_bzip2 = chunk.compression().as_str() == "BZip2";
+        let compression = chunk.compression().as_str().to_string();
+        let is_bzip2 = compression == "BZip2";
         let source_name = file
             .source()
             .and_then(|s| s.rsplit(['\\', '/']).next())
             .unwrap_or("");
-        let method = format!("Inno-{}", chunk.compression().as_str());
+        let method = format!("Inno-{compression}");
         files.push(InnoRecord {
             index,
             path: path.clone(),
@@ -202,7 +239,9 @@ fn build_inno_layout(inno: &Inno<io::BufReader<File>>) -> InnoLayout {
                 file.location()
             ),
             encrypted,
+            compression,
             is_bzip2,
+            location,
         });
     }
 
@@ -245,9 +284,150 @@ fn dir_entry(index: usize, path: &str) -> ArchiveEntry {
     }
 }
 
+fn has_external_data(inno: &Inno<io::BufReader<File>>) -> bool {
+    inno.setup_loader().data_offset() <= 0
+}
+
+fn load_validated_slices(
+    inno: &Inno<io::BufReader<File>>,
+    path: &Path,
+) -> HyperResult<Option<ValidatedSlices>> {
+    if !has_external_data(inno) {
+        return Ok(None);
+    }
+    Ok(Some(inno_slices::validate_inno_slices(inno, path)?))
+}
+
+fn first_encrypted_file_index(inno: &Inno<io::BufReader<File>>) -> Option<usize> {
+    inno.file_entries()
+        .iter()
+        .enumerate()
+        .find_map(|(idx, file)| {
+            let loc = inno.file_locations().get(file.location() as usize)?;
+            loc.chunk().is_encrypted().then_some(idx)
+        })
+}
+
+fn resolve_inno_crypto(
+    inno: &Inno<io::BufReader<File>>,
+    installer_path: &Path,
+    slices: Option<&ValidatedSlices>,
+    passwords: &[String],
+) -> HyperResult<InnoCryptoContext> {
+    let version = inno.version();
+    let modern = version >= (6, 4, 0);
+    let has_password_flag = inno.header().flags.contains(HeaderFlags::PASSWORD);
+    let any_encrypted = inno
+        .file_locations()
+        .iter()
+        .any(|loc| loc.chunk().is_encrypted());
+    let needs_password = has_password_flag || any_encrypted;
+    let use_sha1 = version >= (5, 3, 9);
+    let unicode = version.is_unicode();
+
+    if !needs_password {
+        return Ok(InnoCryptoContext::plaintext(modern, use_sha1, unicode));
+    }
+    if passwords.is_empty() {
+        return Err(HyperError::PasswordRequired);
+    }
+
+    if modern {
+        let enc = inno.encryption_header().ok_or_else(|| {
+            HyperError::CorruptedArchive(
+                "Inno Setup installer is password-protected but has no encryption header".into(),
+            )
+        })?;
+        let salt: [u8; 16] = enc.kdf_salt().into_inner();
+        let iterations = enc.kdf_iterations();
+        let nonce_val = enc.base_nonce();
+        let base_nonce = crypto::base_nonce_bytes(
+            nonce_val.random_xor_start_offset(),
+            nonce_val.random_xor_first_slice(),
+            nonce_val.remaining_random(),
+        );
+        let expected = enc.password_test();
+        for pwd in passwords {
+            let key = crypto::derive_modern_key(pwd, &salt, iterations);
+            if crypto::password_test_verifier(&key, &base_nonce) == expected {
+                return Ok(InnoCryptoContext {
+                    modern: true,
+                    key: Some(key),
+                    base_nonce: Some(base_nonce),
+                    legacy_password: None,
+                    use_sha1,
+                    unicode,
+                });
+            }
+        }
+        return Err(HyperError::WrongPassword);
+    }
+
+    // Legacy pre-6.4 password: the `inno` parser discards the stored hash, so verify
+    // candidates by decrypting + decompressing the first encrypted file payload.
+    if let Some(rec_idx) = first_encrypted_file_index(inno) {
+        let mut last_non_password_error: Option<HyperError> = None;
+        for pwd in passwords {
+            let ctx = InnoCryptoContext {
+                modern: false,
+                key: None,
+                base_nonce: None,
+                legacy_password: Some(pwd.clone()),
+                use_sha1,
+                unicode,
+            };
+            let mut cache = InnoChunkCache::default();
+            match read_record_bytes_with_cache(
+                inno,
+                installer_path,
+                slices,
+                &ctx,
+                rec_idx,
+                u64::MAX,
+                &mut cache,
+            ) {
+                Ok(_) => return Ok(ctx),
+                Err(HyperError::Codec(_)) => continue,
+                Err(HyperError::CorruptedArchive(msg)) => {
+                    if msg.contains("checksum") {
+                        // Decryption and decompression succeeded; the password is right
+                        // and the payload itself is damaged (reported per-entry later).
+                        return Ok(ctx);
+                    }
+                    continue;
+                }
+                Err(e @ (HyperError::Io(_) | HyperError::MissingVolume(_))) => {
+                    last_non_password_error = Some(e);
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        if let Some(e) = last_non_password_error {
+            return Err(e);
+        }
+        return Err(HyperError::WrongPassword);
+    }
+
+    // Password-only legacy installer without encrypted chunks: the parser does not expose
+    // the stored password hash, so any supplied candidate is accepted.
+    let mut ctx = InnoCryptoContext::plaintext(modern, use_sha1, unicode);
+    ctx.legacy_password = passwords.first().cloned();
+    Ok(ctx)
+}
+
+#[allow(dead_code)]
 pub fn try_list_inno(
     path: &Path,
     archive_size: u64,
+) -> HyperResult<Option<(ArchiveInfo, Vec<ArchiveEntry>)>> {
+    try_list_inno_with_passwords(path, archive_size, &[])
+}
+
+pub fn try_list_inno_with_passwords(
+    path: &Path,
+    archive_size: u64,
+    passwords: &[String],
 ) -> HyperResult<Option<(ArchiveInfo, Vec<ArchiveEntry>)>> {
     let Ok(inno) = Inno::open(path) else {
         return Ok(None);
@@ -256,6 +436,12 @@ pub fn try_list_inno(
     if layout.files.is_empty() {
         return Ok(None);
     }
+    let slices = load_validated_slices(&inno, path)?;
+    let _ctx = resolve_inno_crypto(&inno, path, slices.as_ref(), passwords)?;
+    let slice_count = slices
+        .as_ref()
+        .map(|s| s.report.valid_slice_count())
+        .unwrap_or(1);
 
     let mut entries = Vec::with_capacity(layout.dirs.len() + layout.files.len());
     for d in &layout.dirs {
@@ -281,6 +467,16 @@ pub fn try_list_inno(
         });
     }
 
+    let encryption_note = if layout.has_encrypted {
+        " — encrypted payload"
+    } else {
+        ""
+    };
+    let slice_note = if slice_count > 1 {
+        format!(", {slice_count} external .bin slices")
+    } else {
+        String::new()
+    };
     let info = ArchiveInfo {
         path: path.to_path_buf(),
         format: ArchiveFormat::Inno,
@@ -290,9 +486,11 @@ pub fn try_list_inno(
         total_compressed: archive_size,
         has_encrypted_entries: layout.has_encrypted,
         comment: Some(format!(
-            "Inno Setup Installer ({}, App: {}) — {} files reconstructed",
+            "Inno Setup Installer ({}, App: {}){}{} — {} files reconstructed",
             layout.version,
             layout.app_name,
+            encryption_note,
+            slice_note,
             layout.files.len()
         )),
         detected_encoding: if inno.version().is_unicode() {
@@ -300,147 +498,326 @@ pub fn try_list_inno(
         } else {
             "ANSI".to_string()
         },
-        is_split: false,
-        volume_count: 1,
+        is_split: slice_count > 1,
+        volume_count: slice_count,
         has_recovery_record: crate::par2::has_par2_set(path),
     };
     Ok(Some((info, entries)))
 }
 
-/// Decode one file out of a legacy BZip2 data chunk.
-///
-/// Inno BZip2 chunks use the same `zlb\x1a` chunk magic followed by a BZip2 stream.
-/// The CALL/JMP instruction filter (and optional nested-zlib filter) applies to the
-/// file's window inside the decompressed chunk, starting at `file.offset()`.
-fn read_inno_bzip2_file(
-    installer_path: &Path,
-    data_offset: i64,
-    inno: &Inno<io::BufReader<File>>,
-    rec_index: usize,
-    max_out: u64,
-) -> HyperResult<Vec<u8>> {
-    let file = &inno.file_entries()[rec_index];
-    let location = inno
-        .file_locations()
-        .get(file.location() as usize)
-        .ok_or_else(|| HyperError::CorruptedArchive("Inno location index out of range".into()))?;
+// ------------------------------ Chunk data reading ------------------------------
+
+fn chunk_key(location: &FileLocation) -> (u32, u32, u64, u64) {
     let chunk = location.chunk();
-    if chunk.is_encrypted() {
-        return Err(HyperError::CorruptedArchive(
-            "Inno chunk is encrypted (password-protected setup not supported by backend)".into(),
-        ));
-    }
-
-    let mut src = open_inno_chunk_source(
-        installer_path,
-        inno,
-        data_offset,
+    (
         chunk.first_slice(),
+        chunk.last_slice(),
         chunk.start_offset(),
-    )?;
-    let mut magic = [0u8; 4];
-    src.read_exact(&mut magic)?;
-    if &magic != b"zlb\x1a" {
-        return Err(HyperError::CorruptedArchive(format!(
-            "Inno BZip2 chunk has unexpected magic {:02x?}",
-            &magic[..]
-        )));
-    }
-
-    let compressed_limit = chunk.original_size().min(512 * 1024 * 1024);
-    let mut decoder = BzDecoder::new(src.take(compressed_limit));
-    let file_offset = location.file().offset();
-    let file_size = location.file().size().min(max_out);
-    let skip_take = file_offset.min(INNO_MAX_BZIP2_CHUNK_PREFIX);
-    let mut skipped = 0u64;
-    let mut sink = [0u8; 8192];
-    while skipped < skip_take {
-        let want = (skip_take - skipped).min(sink.len() as u64) as usize;
-        let n = decoder.read(&mut sink[..want])?;
-        if n == 0 {
-            return Err(HyperError::CorruptedArchive(
-                "Inno BZip2 chunk ended before file offset".into(),
-            ));
-        }
-        skipped += n as u64;
-    }
-
-    let cap = file_size.min(INNO_MAX_BZIP2_CHUNK_PREFIX);
-    let mut raw = Vec::with_capacity(cap.min(16 * 1024 * 1024) as usize);
-    decoder.take(cap).read_to_end(&mut raw)?;
-    if raw.len() as u64 != cap {
-        return Err(HyperError::CorruptedArchive(
-            "Inno BZip2 chunk ended before end of file data".into(),
-        ));
-    }
-
-    let mut window = raw;
-    let decoded_cow = location
-        .file()
-        .compression_filter()
-        .decode(&mut window)
-        .map_err(|e| HyperError::CorruptedArchive(format!("Inno BZip2 filter decode: {e}")))?;
-    let decoded = decoded_cow.into_owned();
-    if let Err(err) = location.file().validate_checksum(&decoded) {
-        return Err(HyperError::CorruptedArchive(format!(
-            "Inno BZip2 checksum mismatch: {err}"
-        )));
-    }
-    Ok(decoded)
+        chunk.original_size(),
+    )
 }
 
-fn open_inno_chunk_source(
-    installer_path: &Path,
+fn read_raw_chunk(
     inno: &Inno<io::BufReader<File>>,
-    data_offset: i64,
-    first_slice: u32,
-    start_offset: u64,
-) -> HyperResult<File> {
-    if data_offset > 0 {
+    installer_path: &Path,
+    slices: Option<&ValidatedSlices>,
+    location: &FileLocation,
+    crypto_ctx: &InnoCryptoContext,
+) -> HyperResult<Vec<u8>> {
+    let chunk = location.chunk();
+    let first_slice = chunk.first_slice();
+    let last_slice = chunk.last_slice();
+    let start_offset = chunk.start_offset();
+    let compressed_size = chunk.original_size();
+    let encrypted = chunk.is_encrypted();
+    let legacy_encrypted = encrypted && !crypto_ctx.modern;
+    let salt_len = if legacy_encrypted { 8u64 } else { 0u64 };
+    let total_len = 4u64
+        .checked_add(salt_len)
+        .and_then(|n| n.checked_add(compressed_size))
+        .ok_or_else(|| HyperError::CorruptedArchive("Inno chunk size overflow".into()))?;
+
+    let raw = if has_external_data(inno) {
+        let validated = slices.ok_or_else(|| {
+            HyperError::MissingVolume(format!(
+                "Inno Setup external slices are not available beside '{}'",
+                installer_path.display()
+            ))
+        })?;
+        validated.read_chunk(first_slice, last_slice, start_offset, total_len)?
+    } else {
         if first_slice != 0 {
-            return Err(HyperError::UnsupportedFormat(format!(
-                "Inno embedded data references external slice #{first_slice}"
+            return Err(HyperError::CorruptedArchive(format!(
+                "Embedded Inno Setup chunk references external slice #{first_slice}"
             )));
         }
+        let data_offset = inno.setup_loader().data_offset() as u64;
         let mut f = File::open(installer_path)?;
-        f.seek(SeekFrom::Start(data_offset as u64 + start_offset))?;
-        return Ok(f);
-    }
+        f.seek(SeekFrom::Start(
+            data_offset.checked_add(start_offset).ok_or_else(|| {
+                HyperError::CorruptedArchive("Inno chunk file offset overflow".into())
+            })?,
+        ))?;
+        let mut buf = vec![
+            0u8;
+            usize::try_from(total_len).map_err(|_| {
+                HyperError::CorruptedArchive("Inno chunk too large for this platform".into())
+            })?
+        ];
+        f.read_exact(&mut buf).map_err(|e| {
+            HyperError::CorruptedArchive(format!("Inno chunk data is truncated: {e}"))
+        })?;
+        buf
+    };
 
-    // External .bin slices: Inno writes `<base>-1.bin` (and letters for multi-slice disks).
-    let dir = installer_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = installer_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("setup");
-    let base_header = inno.header().base_filename().map(|s| s.to_string());
-    let mut candidates = vec![dir.join(format!("{stem}-{}.bin", first_slice + 1))];
-    if let Some(base) = base_header {
-        let clean_base: String = base
-            .chars()
-            .map(|c| if c == '/' || c == '\\' { '_' } else { c })
-            .collect();
-        candidates.push(dir.join(format!("{clean_base}-{}.bin", first_slice + 1)));
+    if raw.len() < 4 || &raw[..4] != b"zlb\x1a" {
+        return Err(HyperError::CorruptedArchive(format!(
+            "Inno chunk has invalid magic {:02x?} (expected zlb 1a)",
+            raw.get(..4).unwrap_or(&[])
+        )));
     }
-    for cand in &candidates {
-        if cand.is_file() {
-            let mut f = File::open(cand)?;
-            f.seek(SeekFrom::Start(start_offset))?;
-            return Ok(f);
+    let mut body = raw[4 + salt_len as usize..].to_vec();
+    if encrypted {
+        if crypto_ctx.modern {
+            let key = crypto_ctx.key.as_ref().ok_or(HyperError::WrongPassword)?;
+            let base_nonce = crypto_ctx
+                .base_nonce
+                .as_ref()
+                .ok_or_else(|| HyperError::CorruptedArchive("Missing Inno base nonce".into()))?;
+            let nonce = crypto::chunk_nonce(base_nonce, start_offset, first_slice);
+            crypto::apply_xchacha20(key, &nonce, &mut body);
+        } else {
+            let password = crypto_ctx
+                .legacy_password
+                .as_deref()
+                .ok_or(HyperError::WrongPassword)?;
+            let salt: [u8; 8] = raw[4..12].try_into().map_err(|_| {
+                HyperError::CorruptedArchive("Inno legacy chunk salt is truncated".into())
+            })?;
+            crypto::decrypt_legacy_chunk(
+                password,
+                &salt,
+                crypto_ctx.use_sha1,
+                crypto_ctx.unicode,
+                &mut body,
+            );
         }
     }
-    Err(HyperError::CorruptedArchive(format!(
-        "Inno external data slice not found beside '{}'",
-        installer_path.display()
-    )))
+    Ok(body)
 }
 
+fn read_capped<R: Read>(reader: R, max_out: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(max_out).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn decompress_inno_chunk(
+    compression: &str,
+    compressed: &[u8],
+    max_out: u64,
+) -> HyperResult<Vec<u8>> {
+    match compression {
+        "Stored" => {
+            let take = usize::try_from(max_out)
+                .unwrap_or(usize::MAX)
+                .min(compressed.len());
+            Ok(compressed[..take].to_vec())
+        }
+        "Zlib" => {
+            let dec = flate2::read::ZlibDecoder::new(compressed);
+            read_capped(dec, max_out).map_err(|e| {
+                HyperError::Codec(format!("Inno Zlib chunk decompression failed: {e}"))
+            })
+        }
+        "BZip2" => {
+            let dec = BzDecoder::new(compressed);
+            read_capped(dec, max_out).map_err(|e| {
+                HyperError::Codec(format!("Inno BZip2 chunk decompression failed: {e}"))
+            })
+        }
+        "LZMA1" => {
+            if compressed.len() < 5 {
+                return Err(HyperError::Codec(
+                    "Inno LZMA1 chunk header is truncated".into(),
+                ));
+            }
+            let props = compressed[0];
+            let dict_size = u32::from_le_bytes(compressed[1..5].try_into().unwrap());
+            let dec = lzma_rust2::LzmaReader::new_with_props(
+                &compressed[5..],
+                u64::MAX,
+                props,
+                dict_size,
+                None,
+            )
+            .map_err(|e| HyperError::Codec(format!("Inno LZMA1 stream header error: {e}")))?;
+            read_capped(dec, max_out).map_err(|e| {
+                HyperError::Codec(format!("Inno LZMA1 chunk decompression failed: {e}"))
+            })
+        }
+        "LZMA2" => {
+            let Some(&prop) = compressed.first() else {
+                return Err(HyperError::Codec(
+                    "Inno LZMA2 chunk property byte is missing".into(),
+                ));
+            };
+            if prop > 40 {
+                return Err(HyperError::Codec(format!(
+                    "Inno LZMA2 chunk has invalid dictionary property {prop}"
+                )));
+            }
+            let dict_size = if prop == 40 {
+                u32::MAX
+            } else {
+                (2 | u32::from(prop & 1)) << (u32::from(prop) / 2 + 11)
+            };
+            let dec = lzma_rust2::Lzma2Reader::new(&compressed[1..], dict_size, None);
+            read_capped(dec, max_out).map_err(|e| {
+                HyperError::Codec(format!("Inno LZMA2 chunk decompression failed: {e}"))
+            })
+        }
+        other => Err(HyperError::Codec(format!(
+            "Unsupported Inno chunk compression method '{other}'"
+        ))),
+    }
+}
+
+fn needed_for_chunk(inno: &Inno<io::BufReader<File>>, key: (u32, u32, u64, u64)) -> u64 {
+    inno.file_locations()
+        .iter()
+        .filter(|loc| chunk_key(loc) == key)
+        .map(|loc| {
+            // Same expression used by the public File accessor: offset + size.
+            let f = loc.file();
+            f.offset().saturating_add(f.size())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn ensure_chunk_loaded(
+    inno: &Inno<io::BufReader<File>>,
+    installer_path: &Path,
+    slices: Option<&ValidatedSlices>,
+    crypto_ctx: &InnoCryptoContext,
+    location: &FileLocation,
+    cache: &mut InnoChunkCache,
+) -> HyperResult<()> {
+    let key = chunk_key(location);
+    if cache.key == Some(key) {
+        return Ok(());
+    }
+    let needed = needed_for_chunk(inno, key);
+    let compressed_body = read_raw_chunk(inno, installer_path, slices, location, crypto_ctx)?;
+    let compression = location.chunk().compression().as_str();
+    let data = decompress_inno_chunk(compression, &compressed_body, needed)?;
+    if data.len() as u64 != needed {
+        return Err(HyperError::Codec(format!(
+            "Inno chunk decompressed to {} bytes but file entries require {needed} bytes",
+            data.len()
+        )));
+    }
+    cache.key = Some(key);
+    cache.data = data;
+    Ok(())
+}
+
+fn extract_file_from_location(
+    inno: &Inno<io::BufReader<File>>,
+    installer_path: &Path,
+    slices: Option<&ValidatedSlices>,
+    crypto_ctx: &InnoCryptoContext,
+    location: &FileLocation,
+    max_out: u64,
+    cache: &mut InnoChunkCache,
+) -> HyperResult<Vec<u8>> {
+    let file = location.file();
+    let offset = usize::try_from(file.offset()).map_err(|_| {
+        HyperError::CorruptedArchive("Inno file offset exceeds platform limits".into())
+    })?;
+    let size = usize::try_from(file.size()).map_err(|_| {
+        HyperError::CorruptedArchive("Inno file size exceeds platform limits".into())
+    })?;
+    if size == 0 {
+        let mut empty = Vec::new();
+        file.validate_checksum(&empty).map_err(|e| {
+            HyperError::CorruptedArchive(format!("Inno file checksum mismatch: {e}"))
+        })?;
+        let _ = max_out;
+        return Ok(std::mem::take(&mut empty));
+    }
+    ensure_chunk_loaded(inno, installer_path, slices, crypto_ctx, location, cache)?;
+    let end = offset
+        .checked_add(size)
+        .ok_or_else(|| HyperError::CorruptedArchive("Inno file range overflow".into()))?;
+    let window = cache.data.get(offset..end).ok_or_else(|| {
+        HyperError::Codec(format!(
+            "Inno file range {offset}..{end} exceeds decompressed chunk size {}",
+            cache.data.len()
+        ))
+    })?;
+    let mut window_buf = window.to_vec();
+    let decoded_cow = file
+        .compression_filter()
+        .decode(&mut window_buf)
+        .map_err(|e| HyperError::Codec(format!("Inno compression filter decode failed: {e}")))?;
+    let decoded = decoded_cow.into_owned();
+    file.validate_checksum(&decoded)
+        .map_err(|e| HyperError::CorruptedArchive(format!("Inno file checksum mismatch: {e}")))?;
+    let mut out = decoded;
+    if max_out < out.len() as u64 {
+        out.truncate(usize::try_from(max_out).unwrap_or(usize::MAX));
+    }
+    Ok(out)
+}
+
+fn read_record_bytes_with_cache(
+    inno: &Inno<io::BufReader<File>>,
+    installer_path: &Path,
+    slices: Option<&ValidatedSlices>,
+    crypto_ctx: &InnoCryptoContext,
+    rec_index: usize,
+    max_out: u64,
+    cache: &mut InnoChunkCache,
+) -> HyperResult<Vec<u8>> {
+    let Some(file) = inno.file_entries().get(rec_index) else {
+        return Err(HyperError::CorruptedArchive(format!(
+            "Inno file entry #{rec_index} out of range"
+        )));
+    };
+    let Some(location) = inno.file_locations().get(file.location() as usize) else {
+        return Err(HyperError::CorruptedArchive(format!(
+            "Inno location #{rec_index} out of range"
+        )));
+    };
+    extract_file_from_location(
+        inno,
+        installer_path,
+        slices,
+        crypto_ctx,
+        location,
+        max_out,
+        cache,
+    )
+}
+
+#[allow(dead_code)]
 pub fn try_read_inno_entry_bytes(
     path: &Path,
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Option<Vec<u8>>> {
-    let Ok(mut inno) = Inno::open(path) else {
+    try_read_inno_entry_bytes_with_passwords(path, entry_path, &[], max_bytes)
+}
+
+pub fn try_read_inno_entry_bytes_with_passwords(
+    path: &Path,
+    entry_path: &str,
+    passwords: &[String],
+    max_bytes: usize,
+) -> HyperResult<Option<Vec<u8>>> {
+    let Ok(inno) = Inno::open(path) else {
         return Ok(None);
     };
     let layout = build_inno_layout(&inno);
@@ -448,43 +825,49 @@ pub fn try_read_inno_entry_bytes(
     let Some(rec) = layout.files.iter().find(|f| f.path == target) else {
         return Ok(None);
     };
-    let index = rec.index;
-    if rec.is_bzip2 {
-        let data_offset = inno.setup_loader().data_offset();
-        let mut data = read_inno_bzip2_file(path, data_offset, &inno, index, max_bytes as u64)?;
-        data.truncate(max_bytes);
-        return Ok(Some(data));
-    }
-
-    let mut stream = inno.streaming_files(|e| e.index() == index);
-    let Some(item) = stream.next() else {
-        return Err(HyperError::CorruptedArchive(format!(
-            "Inno file entry #{index} not found in payload stream"
-        )));
-    };
-    let (_, mut reader) =
-        item.map_err(|e| HyperError::CorruptedArchive(format!("Inno read error: {e}")))?;
-    let mut out = Vec::new();
-    reader
-        .by_ref()
-        .take(max_bytes as u64)
-        .read_to_end(&mut out)?;
-    Ok(Some(out))
+    let slices = load_validated_slices(&inno, path)?;
+    let crypto_ctx = resolve_inno_crypto(&inno, path, slices.as_ref(), passwords)?;
+    let mut cache = InnoChunkCache::default();
+    let mut data = read_record_bytes_with_cache(
+        &inno,
+        path,
+        slices.as_ref(),
+        &crypto_ctx,
+        rec.index,
+        max_bytes as u64,
+        &mut cache,
+    )?;
+    data.truncate(max_bytes);
+    Ok(Some(data))
 }
 
+#[allow(dead_code)]
 pub fn try_extract_inno(
     path: &Path,
     dest_root: &Path,
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<Option<ExtractReport>> {
-    let Ok(mut inno) = Inno::open(path) else {
+    let passwords: Vec<String> = opts.password.iter().cloned().collect();
+    try_extract_inno_with_passwords(path, dest_root, opts, &passwords, cancel)
+}
+
+pub fn try_extract_inno_with_passwords(
+    path: &Path,
+    dest_root: &Path,
+    opts: &ExtractOptions,
+    passwords: &[String],
+    cancel: &CancelToken,
+) -> HyperResult<Option<ExtractReport>> {
+    let Ok(inno) = Inno::open(path) else {
         return Ok(None);
     };
     let layout = build_inno_layout(&inno);
     if layout.files.is_empty() {
         return Ok(None);
     }
+    let slices = load_validated_slices(&inno, path)?;
+    let crypto_ctx = resolve_inno_crypto(&inno, path, slices.as_ref(), passwords)?;
 
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
@@ -507,6 +890,12 @@ pub fn try_extract_inno(
         skipped_existing: 0,
     };
 
+    if let Some(validated) = slices.as_ref() {
+        for w in &validated.report.warnings {
+            report.warnings.push(format!("Inno slices: {w}"));
+        }
+    }
+
     for d in &layout.dirs {
         cancel.check()?;
         if !selected_path(d, &selected) {
@@ -517,74 +906,28 @@ pub fn try_extract_inno(
         report.extracted_dirs += 1;
     }
 
-    let mut normal_targets: HashMap<usize, (&InnoRecord, PathBuf)> = HashMap::new();
-    let mut bzip2_targets: Vec<(&InnoRecord, PathBuf)> = Vec::new();
+    let mut cache = InnoChunkCache::default();
     for rec in &layout.files {
+        cancel.check()?;
         if !selected_path(&rec.path, &selected) {
             continue;
         }
-        cancel.check()?;
         guard.check_entry_header(&rec.path, 0, rec.size)?;
         let desired = sanitize_archive_path(&rec.path, dest_root, &opts.security)?;
         let Some(out_path) = policy.resolve(&desired) else {
             report.skipped_existing += 1;
             continue;
         };
-        if rec.is_bzip2 {
-            bzip2_targets.push((rec, out_path));
-        } else {
-            normal_targets.insert(rec.index, (rec, out_path));
-        }
-    }
-
-    if !normal_targets.is_empty() {
-        let mut stream = inno.streaming_files(|e| normal_targets.contains_key(&e.index()));
-        while let Some(item) = stream.next() {
-            cancel.check()?;
-            match item {
-                Ok((entry, mut reader)) => {
-                    let Some((rec, out_path)) = normal_targets.remove(&entry.index()) else {
-                        continue;
-                    };
-                    let res =
-                        write_inno_stream(rec, &mut reader, &out_path, &guard, &opts.security);
-                    match res {
-                        Ok(written) => {
-                            report.extracted_files += 1;
-                            report.total_bytes += written;
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&out_path);
-                            report
-                                .warnings
-                                .push(format!("Inno entry '{}' skipped: {e}", rec.path));
-                            report.skipped_corrupt.push(CorruptEntryReport {
-                                entry_path: rec.path.clone(),
-                                reason: e.to_string(),
-                                offset: None,
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    report
-                        .warnings
-                        .push(format!("Inno Setup payload stream error: {e}"));
-                    report.skipped_corrupt.push(CorruptEntryReport {
-                        entry_path: "<inno-stream>".to_string(),
-                        reason: e.to_string(),
-                        offset: None,
-                    });
-                }
-            }
-        }
-    }
-
-    let data_offset = inno.setup_loader().data_offset();
-    for (rec, out_path) in bzip2_targets {
-        cancel.check()?;
         let res = (|| -> HyperResult<u64> {
-            let data = read_inno_bzip2_file(path, data_offset, &inno, rec.index, rec.size)?;
+            let data = read_record_bytes_with_cache(
+                &inno,
+                path,
+                slices.as_ref(),
+                &crypto_ctx,
+                rec.index,
+                rec.size,
+                &mut cache,
+            )?;
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -596,7 +939,7 @@ pub fn try_extract_inno(
                 &rec.path,
                 data.len() as u64,
                 data.len() as u64,
-                data.len() as u64,
+                rec.size,
             )?;
             Ok(data.len() as u64)
         })();
@@ -621,27 +964,4 @@ pub fn try_extract_inno(
 
     report.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(Some(report))
-}
-
-fn write_inno_stream<R: Read>(
-    rec: &InnoRecord,
-    reader: &mut R,
-    out_path: &Path,
-    guard: &ZipBombGuard,
-    security: &crate::security::SecurityPolicy,
-) -> HyperResult<u64> {
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = hyperzip_win::fs_io::create_preallocated_file(out_path, rec.size)?;
-    let written = io::copy(reader, &mut out)?;
-    out.flush()?;
-    if written > security.max_single_file_bytes {
-        return Err(HyperError::ZipBombBlocked(format!(
-            "Entry '{}' exceeds maximum single file size",
-            rec.path
-        )));
-    }
-    guard.record_written_bytes(&rec.path, written, written, 0)?;
-    Ok(written)
 }

@@ -58,6 +58,10 @@ pub struct HealthReport {
     /// passwords; entries without a usable password are skipped, not failed).
     pub has_encrypted_entries: bool,
     pub elapsed_ms: u64,
+    /// True when this report was served from the on-disk health cache
+    /// (file fingerprint matched a previous full scan) instead of re-scanning.
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 /// Create the default health-scan `ExtractOptions` (best-effort, no disk writes).
@@ -93,6 +97,8 @@ pub fn scan_archive_health(
     progress: Option<&ProgressCallback>,
 ) -> HyperResult<HealthReport> {
     let start = Instant::now();
+    let topo = hyperzip_win::cpu::detect_cpu_topology();
+    let _thread_guard = cancel.thread_registration_guard(&topo);
     let format = ArchiveFormat::detect(archive_path)
         .ok_or_else(|| HyperError::UnsupportedFormat(archive_path.display().to_string()))?;
 
@@ -152,6 +158,7 @@ pub fn scan_archive_health(
                         has_recovery_record: has_recovery,
                         has_encrypted_entries: false,
                         elapsed_ms: start.elapsed().as_millis() as u64,
+                        from_cache: false,
                     });
                 }
             };
@@ -195,6 +202,7 @@ pub fn scan_archive_health(
                 has_recovery_record: has_recovery,
                 has_encrypted_entries: test.security_alerts.iter().any(|s| s.contains("encrypt")),
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                from_cache: false,
             })
         }
         _ => {
@@ -228,6 +236,7 @@ pub fn scan_archive_health(
                 has_recovery_record: has_recovery,
                 has_encrypted_entries: has_encrypted,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                from_cache: false,
             })
         }
     }
@@ -306,4 +315,235 @@ pub fn corrupt_entries_to_health(entries: &[CorruptEntryReport]) -> Vec<HealthBa
             detail: c.reason.clone(),
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Large-archive health cache
+// ---------------------------------------------------------------------------
+//
+// A full integrity scan of a multi-GB archive is expensive. For large files we
+// record a cheap fingerprint (mtime + size + head/tail quick hash) next to the
+// resulting HealthReport; when the same path is opened again and the fingerprint
+// still matches, the previous report is reused and no re-scan is performed.
+
+/// Bytes hashed from each end of the file for the quick fingerprint.
+const FINGERPRINT_CHUNK: usize = 64 * 1024;
+
+/// Cheap file identity used to decide whether a cached health report is still valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    pub mtime_ms: u64,
+    pub size: u64,
+    pub head_hash: u64,
+    pub tail_hash: u64,
+}
+
+/// One cached health result keyed by the normalized archive path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthCacheEntry {
+    pub fingerprint: FileFingerprint,
+    pub report: HealthReport,
+    /// Unix timestamp (seconds) when this entry was written.
+    pub saved_at: u64,
+}
+
+/// On-disk cache file (JSON map: normalized path → entry).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealthCache {
+    #[serde(default)]
+    pub entries: std::collections::BTreeMap<String, HealthCacheEntry>,
+}
+
+/// Maximum number of cached reports retained (oldest evicted first).
+const HEALTH_CACHE_MAX: usize = 256;
+
+/// Path of the persistent health cache file.
+pub fn health_cache_path() -> PathBuf {
+    crate::config::data_dir().join("health_cache.json")
+}
+
+fn normalize_cache_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+/// Compute a cheap (mtime, size, head/tail hash) fingerprint of `path`.
+/// Returns `None` when the file cannot be stat'ed / read.
+pub fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = vec![0u8; FINGERPRINT_CHUNK.min(size as usize)];
+    let head_hash = if head.is_empty() {
+        0
+    } else {
+        match f.read_exact(&mut head) {
+            Ok(()) => fnv1a64(&head),
+            Err(_) => return None,
+        }
+    };
+
+    let tail_hash = if size > FINGERPRINT_CHUNK as u64 {
+        let tail_len = FINGERPRINT_CHUNK;
+        let mut tail = vec![0u8; tail_len];
+        match f
+            .seek(SeekFrom::End(-(tail_len as i64)))
+            .and_then(|_| f.read_exact(&mut tail))
+        {
+            Ok(()) => fnv1a64(&tail),
+            Err(_) => return None,
+        }
+    } else {
+        // Small file: head already covered the whole content.
+        head_hash
+    };
+
+    Some(FileFingerprint {
+        mtime_ms,
+        size,
+        head_hash,
+        tail_hash,
+    })
+}
+
+impl HealthCache {
+    /// Load the persistent cache; returns an empty cache on any error.
+    pub fn load() -> Self {
+        let path = health_cache_path();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Self>(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist the cache (best-effort; parent dir is created as needed).
+    pub fn save(&self) {
+        let path = health_cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// Look up a report for `path` whose fingerprint still matches `fp`.
+    pub fn lookup(&self, path: &Path, fp: &FileFingerprint) -> Option<&HealthReport> {
+        let key = normalize_cache_key(path);
+        self.entries
+            .get(&key)
+            .filter(|e| &e.fingerprint == fp)
+            .map(|e| &e.report)
+    }
+
+    /// Insert / replace a report for `path`, evicting the oldest entries past the cap.
+    pub fn store(&mut self, path: &Path, fp: FileFingerprint, mut report: HealthReport) {
+        report.from_cache = false;
+        let key = normalize_cache_key(path);
+        let saved_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.entries.insert(
+            key,
+            HealthCacheEntry {
+                fingerprint: fp,
+                report,
+                saved_at,
+            },
+        );
+        // Evict oldest when over capacity.
+        while self.entries.len() > HEALTH_CACHE_MAX {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.saved_at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Drop any entry for `path`.
+    pub fn invalidate(&mut self, path: &Path) {
+        self.entries.remove(&normalize_cache_key(path));
+    }
+}
+
+/// Scan with health-cache support: when the file fingerprint matches a previous
+/// scan the cached report is returned (with `from_cache = true`); otherwise a
+/// fresh scan runs and its result is persisted for next time.
+///
+/// Cache reuse is only attempted for archives at least 32 MiB — re-scanning
+/// tiny archives is cheap and always fresher.
+pub const HEALTH_CACHE_MIN_SIZE: u64 = 32 * 1024 * 1024;
+
+pub fn scan_archive_health_cached(
+    archive_path: &Path,
+    password: Option<&str>,
+    use_vault: bool,
+    max_entry_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<HealthReport> {
+    let fp = file_fingerprint(archive_path);
+    let use_cache = fp
+        .as_ref()
+        .map(|f| f.size >= HEALTH_CACHE_MIN_SIZE)
+        .unwrap_or(false);
+
+    if use_cache {
+        if let Some(fp_ref) = fp.as_ref() {
+            let cache = HealthCache::load();
+            if let Some(rep) = cache.lookup(archive_path, fp_ref) {
+                let mut rep = rep.clone();
+                rep.from_cache = true;
+                return Ok(rep);
+            }
+        }
+    }
+
+    let report = scan_archive_health(
+        archive_path,
+        password,
+        use_vault,
+        max_entry_bytes,
+        max_total_bytes,
+        cancel,
+        progress,
+    )?;
+
+    if use_cache {
+        if let Some(fp) = fp {
+            let mut cache = HealthCache::load();
+            cache.store(archive_path, fp, report.clone());
+            cache.save();
+        }
+    }
+    Ok(report)
 }

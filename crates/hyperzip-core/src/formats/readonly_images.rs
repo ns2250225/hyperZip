@@ -395,66 +395,321 @@ pub fn read_iso_entry_bytes(
 
 pub use super::wim::{extract_wim, list_wim, read_wim_entry_bytes};
 
-// ================================ DMG (Apple UDIF `koly` Trailer) ================================
+// ============================ Filesystem Volume Bridge ============================
 
-struct DmgSection {
-    name: String,
-    offset: u64,
-    size: u64,
+use super::diskfs::{sanitize_component, FsVolume, OwnedWindowDisk};
+use std::sync::Arc;
+
+/// A browsable filesystem found inside a disk image (DMG partition, VHD/VHDX
+/// partition or whole-disk volume).
+struct ImageVolume {
+    /// Sanitized top-level folder name used as path prefix (empty = root).
+    prefix: String,
+    volume: FsVolume,
+    /// Compression/container + filesystem label shown in the `method` column.
+    method: String,
+    /// Volume description (partition name/id, container type, ...).
+    comment: String,
 }
 
-fn parse_dmg_sections(path: &Path) -> HyperResult<Vec<DmgSection>> {
-    let mut f = File::open(path)?;
-    let file_len = f.metadata()?.len();
-    if file_len < 512 {
-        return Err(HyperError::CorruptedArchive(
-            "File too small to be a valid Apple DMG image".into(),
-        ));
+fn join_fs_path(prefix: &str, rel: &str) -> String {
+    if prefix.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{rel}")
     }
+}
 
-    f.seek(SeekFrom::End(-512))?;
-    let mut koly = [0u8; 512];
-    f.read_exact(&mut koly)?;
-    if &koly[0..4] != b"koly" {
-        return Err(HyperError::CorruptedArchive(
-            "Invalid Apple UDIF DMG signature (expected 'koly' trailer)".into(),
-        ));
+/// Map a filesystem node path to an extraction-safe relative path. Every
+/// component goes through the same transformation on list/extract/preview so
+/// entry paths stay consistent.
+fn sanitize_fs_rel(raw: &str) -> String {
+    raw.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let cleaned: String = sanitize_component(seg)
+                .chars()
+                .map(|ch| {
+                    if crate::security::is_bidi_control_char(ch) {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            let stem = cleaned
+                .split('.')
+                .next()
+                .unwrap_or(cleaned.as_str())
+                .trim_end_matches([' ', '.']);
+            let upper = stem.to_ascii_uppercase();
+            let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+                    && upper.len() == 4
+                    && upper.as_bytes()[3].is_ascii_digit());
+            if reserved {
+                format!("_{cleaned}")
+            } else {
+                cleaned
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn append_volume_entries(
+    vol: &ImageVolume,
+    entries: &mut Vec<ArchiveEntry>,
+    total_uncompressed: &mut u64,
+) {
+    for node in &vol.volume.nodes {
+        let rel = sanitize_fs_rel(&node.path);
+        if rel.is_empty() {
+            continue;
+        }
+        let path = join_fs_path(&vol.prefix, &rel);
+        *total_uncompressed = total_uncompressed.saturating_add(node.size);
+        entries.push(ArchiveEntry {
+            index: entries.len(),
+            path: path.clone(),
+            raw_name: path.into_bytes(),
+            is_dir: node.is_dir,
+            is_symlink: false,
+            symlink_target: None,
+            size: node.size,
+            compressed_size: node.size,
+            modified: None,
+            crc32: None,
+            encrypted: false,
+            method: vol.method.clone(),
+            comment: Some(vol.comment.clone()),
+        });
     }
+}
 
-    let read_u64_be = |buf: &[u8], off: usize| -> HyperResult<u64> {
-        let bytes: [u8; 8] = buf
-            .get(off..off + 8)
-            .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| HyperError::CorruptedArchive("Truncated DMG header field".into()))?;
-        Ok(u64::from_be_bytes(bytes))
+fn volume_list_result(
+    path: &Path,
+    format: ArchiveFormat,
+    archive_size: u64,
+    volumes: &[ImageVolume],
+    title: &str,
+) -> (ArchiveInfo, Vec<ArchiveEntry>) {
+    let mut entries = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let mut labels = Vec::new();
+    for v in volumes {
+        labels.push(if v.prefix.is_empty() {
+            v.volume.kind.display_name().to_string()
+        } else {
+            format!("{} ({})", v.prefix, v.volume.kind.display_name())
+        });
+        append_volume_entries(v, &mut entries, &mut total_uncompressed);
+    }
+    let info = ArchiveInfo {
+        path: path.to_path_buf(),
+        format,
+        archive_size,
+        entry_count: entries.len(),
+        total_uncompressed,
+        total_compressed: archive_size,
+        has_encrypted_entries: false,
+        comment: Some(format!("{title} — {}", labels.join(", "))),
+        detected_encoding: "UTF-8".to_string(),
+        is_split: false,
+        volume_count: 1,
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
+    (info, entries)
+}
 
-    let data_fork_offset = read_u64_be(&koly, 24)?;
-    let data_fork_length = read_u64_be(&koly, 32)?;
-    let xml_offset = read_u64_be(&koly, 216)?;
-    let xml_length = read_u64_be(&koly, 224)?;
+fn is_path_selected(path: &str, selected: &HashSet<String>) -> bool {
+    if selected.is_empty() {
+        return true;
+    }
+    let p = path.trim_matches('/');
+    if selected.contains(p) {
+        return true;
+    }
+    selected.iter().any(|sel| {
+        let sel = sel.trim_matches('/');
+        !sel.is_empty()
+            && p.len() > sel.len()
+            && p.starts_with(sel)
+            && p.as_bytes().get(sel.len()) == Some(&b'/')
+    })
+}
 
-    let mut sections = Vec::new();
-    if xml_length > 0 && xml_offset + xml_length <= file_len {
-        sections.push(DmgSection {
-            name: "metadata/udif_plist.xml".to_string(),
-            offset: xml_offset,
-            size: xml_length,
+/// Resolve a duplicate prefix name by appending `_2`, `_3`, ...
+fn unique_prefix(base: String, used: &mut HashSet<String>) -> String {
+    let mut prefix = base.clone();
+    let mut n = 2usize;
+    while !used.insert(prefix.clone()) {
+        prefix = format!("{base}_{n}");
+        n += 1;
+    }
+    prefix
+}
+
+fn extract_volumes(
+    volumes: &[ImageVolume],
+    dest_root: &Path,
+    opts: &ExtractOptions,
+    cancel: &CancelToken,
+    start: Instant,
+) -> HyperResult<ExtractReport> {
+    std::fs::create_dir_all(dest_root)?;
+    let selected_set: HashSet<String> = opts
+        .selected_entries
+        .iter()
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
+        .collect();
+    let guard = ZipBombGuard::new(opts.security.clone());
+    let policy = OverwritePolicy::from_options(opts);
+    let mut extracted_files = 0usize;
+    let mut extracted_dirs = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut total_bytes = 0u64;
+
+    for v in volumes {
+        for node in &v.volume.nodes {
+            cancel.check()?;
+            let rel = sanitize_fs_rel(&node.path);
+            if rel.is_empty() {
+                continue;
+            }
+            let entry_path = join_fs_path(&v.prefix, &rel);
+            if !is_path_selected(&entry_path, &selected_set) {
+                continue;
+            }
+            let out_path = sanitize_archive_path(&entry_path, dest_root, &opts.security)?;
+            if node.is_dir {
+                std::fs::create_dir_all(&out_path)?;
+                extracted_dirs += 1;
+                continue;
+            }
+            let Some(out_path) = policy.resolve(&out_path) else {
+                skipped_existing += 1;
+                continue;
+            };
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            guard.check_entry_header(&entry_path, node.size, node.size)?;
+            let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, node.size)?;
+            let mut written = 0u64;
+            let expected = node.size;
+            let entry_ref = &entry_path;
+            let n = v.volume.copy_node_to(node, expected, |chunk| {
+                cancel.check()?;
+                out.write_all(chunk)?;
+                written += chunk.len() as u64;
+                guard.record_written_bytes(entry_ref, chunk.len() as u64, written, expected)?;
+                Ok(())
+            })?;
+            total_bytes = total_bytes.saturating_add(n);
+            extracted_files += 1;
+        }
+    }
+
+    Ok(ExtractReport {
+        output_dir: dest_root.to_path_buf(),
+        extracted_files,
+        extracted_dirs,
+        total_bytes,
+        skipped_corrupt: Vec::new(),
+        warnings: Vec::new(),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        smart_subfolder_created: false,
+        skipped_existing,
+    })
+}
+
+fn read_volume_entry_bytes(
+    volumes: &[ImageVolume],
+    entry_path: &str,
+    max_bytes: usize,
+) -> HyperResult<Option<Vec<u8>>> {
+    let target = entry_path.replace('\\', "/");
+    let target = target.trim_matches('/');
+    for v in volumes {
+        for node in &v.volume.nodes {
+            let rel = sanitize_fs_rel(&node.path);
+            if rel.is_empty() || node.is_dir {
+                continue;
+            }
+            if join_fs_path(&v.prefix, &rel) == target {
+                return Ok(Some(v.volume.read_node_bytes(node, max_bytes)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// ================================ DMG (Apple UDIF `koly` Trailer) ================================
+
+/// Discover filesystems inside every compressed `blkx` partition of a DMG.
+fn dmg_fs_volumes(path: &Path) -> Vec<ImageVolume> {
+    let Ok(partitions) = super::dmg_udif::parse_dmg_partitions(path) else {
+        return Vec::new();
+    };
+    let mut used: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, part) in partitions.into_iter().enumerate() {
+        let super::dmg_udif::DmgPartition {
+            name,
+            id,
+            disk,
+            method,
+            ..
+        } = part;
+        if disk.size() < 512 {
+            continue;
+        }
+        let Some(volume) = FsVolume::scan(disk) else {
+            continue;
+        };
+        let base = if name.trim().is_empty() {
+            format!("partition_{}", idx + 1)
+        } else {
+            sanitize_component(name.trim())
+        };
+        let prefix = unique_prefix(base, &mut used);
+        let method_str = format!("{}-{}", method, volume.kind.display_name());
+        let comment = format!(
+            "{}{} ({}, ID {id})",
+            name,
+            if volume.label.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", volume.label)
+            },
+            method
+        );
+        out.push(ImageVolume {
+            prefix,
+            volume,
+            method: method_str,
+            comment,
         });
     }
-    if data_fork_length > 0 && data_fork_offset + data_fork_length <= file_len {
-        sections.push(DmgSection {
-            name: "payload/disk_data_fork.img".to_string(),
-            offset: data_fork_offset,
-            size: data_fork_length,
-        });
-    }
-    Ok(sections)
+    out
 }
 
 pub fn list_dmg(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
-    let sections = parse_dmg_sections(path)?;
+    let volumes = dmg_fs_volumes(path);
+    if !volumes.is_empty() {
+        return Ok(volume_list_result(
+            path,
+            ArchiveFormat::Dmg,
+            archive_size,
+            &volumes,
+            "Apple UDIF Disk Image",
+        ));
+    }
+    let sections = super::dmg_udif::parse_dmg_sections(path)?;
     let total_uncompressed: u64 = sections.iter().map(|s| s.size).sum();
 
     let entries = sections
@@ -501,9 +756,13 @@ pub fn extract_dmg(
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
     let start = Instant::now();
+    let volumes = dmg_fs_volumes(path);
+    if !volumes.is_empty() {
+        return extract_volumes(&volumes, dest_root, opts, cancel, start);
+    }
     std::fs::create_dir_all(dest_root)?;
     let policy = OverwritePolicy::from_options(opts);
-    let sections = parse_dmg_sections(path)?;
+    let sections = super::dmg_udif::parse_dmg_sections(path)?;
     let mut f = File::open(path)?;
     let mut extracted_files = 0usize;
     let mut skipped_existing = 0usize;
@@ -549,7 +808,13 @@ pub fn read_dmg_entry_bytes(
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
-    let sections = parse_dmg_sections(path)?;
+    let volumes = dmg_fs_volumes(path);
+    if !volumes.is_empty() {
+        if let Some(bytes) = read_volume_entry_bytes(&volumes, &target, max_bytes)? {
+            return Ok(bytes);
+        }
+    }
+    let sections = super::dmg_udif::parse_dmg_sections(path)?;
     for s in sections {
         if s.name.trim_matches('/') == target {
             let mut f = File::open(path)?;
@@ -715,11 +980,87 @@ fn parse_vhd_or_vhdx(
     ))
 }
 
+/// Discover filesystems inside a VHD/VHDX virtual disk (per partition, or on
+/// the whole disk for raw-formatted / superfloppy images).
+fn virtual_disk_fs_volumes(path: &Path, format: ArchiveFormat) -> Vec<ImageVolume> {
+    let info = if format == ArchiveFormat::Vhdx {
+        super::virtual_disk::open_vhdx(path)
+    } else {
+        super::virtual_disk::open_vhd(path)
+    };
+    let Ok(info) = info else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let partitions = super::virtual_disk::detect_partitions(&*info.disk, info.logical_sector_size);
+    if !partitions.is_empty() {
+        let mut used: HashSet<String> = HashSet::new();
+        for (idx, p) in partitions.into_iter().enumerate() {
+            let window: Arc<dyn super::diskfs::DiskReader> =
+                Arc::new(OwnedWindowDisk::new(info.disk.clone(), p.base, p.len));
+            let Some(volume) = FsVolume::scan(window) else {
+                continue;
+            };
+            let base = if p.label.trim().is_empty() {
+                format!("partition_{}", idx + 1)
+            } else {
+                sanitize_component(p.label.trim())
+            };
+            let prefix = unique_prefix(base, &mut used);
+            let method_str = format!("{}-{}", info.method, volume.kind.display_name());
+            let comment = format!(
+                "{} partition #{} [{}] ({})",
+                info.method,
+                idx + 1,
+                if volume.label.is_empty() {
+                    volume.kind.display_name()
+                } else {
+                    volume.label.as_str()
+                },
+                info.description
+            );
+            out.push(ImageVolume {
+                prefix,
+                volume,
+                method: method_str,
+                comment,
+            });
+        }
+        return out;
+    }
+    if let Some(volume) = FsVolume::scan(info.disk.clone()) {
+        let method_str = format!("{}-{}", info.method, volume.kind.display_name());
+        let comment = format!("{} ({})", info.description, volume.kind.display_name());
+        out.push(ImageVolume {
+            prefix: String::new(),
+            volume,
+            method: method_str,
+            comment,
+        });
+    }
+    out
+}
+
 pub fn list_vhd_or_vhdx(
     path: &Path,
     format: ArchiveFormat,
 ) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    let volumes = virtual_disk_fs_volumes(path, format);
+    if !volumes.is_empty() {
+        let title = if format == ArchiveFormat::Vhdx {
+            "Microsoft VHDX Virtual Disk"
+        } else {
+            "Microsoft VHD Virtual Disk"
+        };
+        return Ok(volume_list_result(
+            path,
+            format,
+            archive_size,
+            &volumes,
+            title,
+        ));
+    }
     let (desc, items) = parse_vhd_or_vhdx(path, format)?;
     let total_uncompressed: u64 = items.iter().map(|i| i.size).sum();
 
@@ -768,6 +1109,10 @@ pub fn extract_vhd_or_vhdx(
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
     let start = Instant::now();
+    let volumes = virtual_disk_fs_volumes(path, format);
+    if !volumes.is_empty() {
+        return extract_volumes(&volumes, dest_root, opts, cancel, start);
+    }
     std::fs::create_dir_all(dest_root)?;
     let policy = OverwritePolicy::from_options(opts);
     let (_, items) = parse_vhd_or_vhdx(path, format)?;
@@ -822,6 +1167,12 @@ pub fn read_vhd_entry_bytes(
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
+    let volumes = virtual_disk_fs_volumes(path, format);
+    if !volumes.is_empty() {
+        if let Some(bytes) = read_volume_entry_bytes(&volumes, &target, max_bytes)? {
+            return Ok(bytes);
+        }
+    }
     let (_, items) = parse_vhd_or_vhdx(path, format)?;
     for it in items {
         if it.name.trim_matches('/') == target {

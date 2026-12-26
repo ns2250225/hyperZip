@@ -2,6 +2,7 @@
 
 use crate::error::{HyperError, HyperResult};
 use crate::smart::InputFile;
+use crate::types::CompressOptions;
 use crate::vault::PasswordVault;
 use std::path::{Path, PathBuf};
 
@@ -212,6 +213,36 @@ pub fn collect_input_files_with_excludes(
                 });
             }
         }
+    }
+    Ok(files)
+}
+
+/// Collect input files applying the full [`CompressOptions`] exclusion rules
+/// (explicit exclude patterns, optional `.gitignore` discovery, and Privacy Mode junk removal).
+pub fn collect_input_files_for_options(
+    inputs: &[PathBuf],
+    opts: &CompressOptions,
+) -> HyperResult<Vec<InputFile>> {
+    let mut merged_excludes = opts.exclude_patterns.clone();
+    if opts.respect_gitignore {
+        for input in inputs {
+            let root_dir = if input.is_dir() {
+                Some(input.as_path())
+            } else {
+                input.parent()
+            };
+            if let Some(dir) = root_dir {
+                for pat in load_gitignore_patterns(dir) {
+                    if !merged_excludes.contains(&pat) {
+                        merged_excludes.push(pat);
+                    }
+                }
+            }
+        }
+    }
+    let mut files = collect_input_files_with_excludes(inputs, &merged_excludes)?;
+    if opts.privacy_mode {
+        files.retain(|f| !crate::security::is_os_junk_file(&f.archive_path));
     }
     Ok(files)
 }

@@ -155,6 +155,17 @@ impl Default for BuiltinShellItemOverride {
     }
 }
 
+/// Preferred editor when double-clicking a text/config entry inside an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EditOpenMode {
+    /// Open the built-in modal text editor (default).
+    #[default]
+    Builtin,
+    /// Launch the configured external editor and write back on every save.
+    External,
+}
+
 /// A reusable compression configuration template shared by GUI and CLI (`hyperzip.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompressTemplate {
@@ -180,6 +191,12 @@ pub struct CompressTemplate {
     pub exclude_patterns: Vec<String>,
     #[serde(default)]
     pub respect_gitignore: bool,
+    /// Train + embed a Zstd custom dictionary (`.tar.zst` / `.zst`).
+    #[serde(default)]
+    pub zstd_dict: bool,
+    /// Mixed compression strategy rules applied to matched files.
+    #[serde(default)]
+    pub rules: Vec<crate::strategy::CompressRule>,
 }
 
 impl CompressTemplate {
@@ -196,6 +213,8 @@ impl CompressTemplate {
         opts.privacy_mode = self.privacy_mode;
         opts.exclude_patterns = self.exclude_patterns.clone();
         opts.respect_gitignore = self.respect_gitignore;
+        opts.zstd_dict = self.zstd_dict;
+        opts.rules = self.rules.clone();
     }
 
     /// Build a named template from existing `CompressOptions`.
@@ -217,6 +236,8 @@ impl CompressTemplate {
             privacy_mode: opts.privacy_mode,
             exclude_patterns: opts.exclude_patterns.clone(),
             respect_gitignore: opts.respect_gitignore,
+            zstd_dict: opts.zstd_dict,
+            rules: opts.rules.clone(),
         }
     }
 }
@@ -262,6 +283,10 @@ pub struct HyperConfig {
     pub default_encoding: EncodingChoice,
     pub default_preset: CompressionPreset,
     pub default_core_mode: CoreMode,
+    /// GPU adapter preference for PAR2 compute acceleration:
+    /// `"high-performance"` (default), `"low-power"`, `"cpu"`, or `"luid:<hex>"`.
+    #[serde(default = "default_gpu_adapter")]
+    pub gpu_adapter: String,
     pub smart_store_enabled: bool,
     pub smart_extract_enabled: bool,
     #[serde(default)]
@@ -290,6 +315,13 @@ pub struct HyperConfig {
     pub record_recent_archives: bool,
     pub auto_update_check: bool,
     pub update_channel: String,
+    /// When true and an update is found, automatically download and replace
+    /// the executable in place (no manual confirmation).
+    #[serde(default)]
+    pub auto_update_install: bool,
+    /// Custom update manifest URL; empty = built-in GitHub release manifest.
+    #[serde(default = "default_update_manifest_url")]
+    pub update_manifest_url: String,
     /// User-defined context-menu entries, injected into the HyperZip cascading submenu.
     #[serde(default)]
     pub shell_custom_items: Vec<ShellCustomItem>,
@@ -321,6 +353,32 @@ pub struct HyperConfig {
     /// Saved compression configuration templates shared between GUI and CLI.
     #[serde(default)]
     pub compress_templates: Vec<CompressTemplate>,
+    /// Last-used mixed compression strategy rules (GUI compress dialog).
+    #[serde(default)]
+    pub compress_rules: Vec<crate::strategy::CompressRule>,
+    /// Editor used when double-clicking a text/config entry inside an archive.
+    #[serde(default)]
+    pub edit_open_mode: EditOpenMode,
+    /// Optional external editor command line for in-archive editing.
+    /// Empty = system default handler; `{file}` is replaced by the temp file path
+    /// (otherwise the path is appended as the last argument).
+    #[serde(default)]
+    pub external_editor_command: String,
+}
+
+fn default_gpu_adapter() -> String {
+    "high-performance".to_string()
+}
+
+fn default_update_manifest_url() -> String {
+    #[cfg(feature = "updater")]
+    {
+        crate::updater::DEFAULT_UPDATE_MANIFEST_URL.to_string()
+    }
+    #[cfg(not(feature = "updater"))]
+    {
+        "https://github.com/ns2250225/hyperZip/releases/latest/download/update.json".to_string()
+    }
 }
 
 fn default_queue_max_concurrent() -> usize {
@@ -374,6 +432,7 @@ impl Default for HyperConfig {
             default_encoding: EncodingChoice::Auto,
             default_preset: CompressionPreset::Balanced,
             default_core_mode: CoreMode::All,
+            gpu_adapter: default_gpu_adapter(),
             smart_store_enabled: true,
             smart_extract_enabled: true,
             delete_archive_after_extract: false,
@@ -388,6 +447,8 @@ impl Default for HyperConfig {
             record_recent_archives: true,
             auto_update_check: true,
             update_channel: "stable".to_string(),
+            auto_update_install: false,
+            update_manifest_url: default_update_manifest_url(),
             shell_custom_items: Vec::new(),
             shell_builtin_overrides: Vec::new(),
             default_archive_exts: Vec::new(),
@@ -397,6 +458,9 @@ impl Default for HyperConfig {
             queue_notify_on_done: true,
             queue_auto_shutdown_on_done: false,
             compress_templates: Vec::new(),
+            compress_rules: Vec::new(),
+            edit_open_mode: EditOpenMode::Builtin,
+            external_editor_command: String::new(),
         }
     }
 }

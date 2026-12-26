@@ -37,8 +37,14 @@ fn open_decompressed_stream(path: &Path, format: ArchiveFormat) -> HyperResult<B
             Ok(Box::new(flate2::read::MultiGzDecoder::new(buf)))
         }
         ArchiveFormat::TarZst | ArchiveFormat::Zst => {
-            let dec = zstd::stream::read::Decoder::new(buf)
-                .map_err(|e| HyperError::Codec(format!("Zstd decoder init failed: {e}")))?;
+            // HyperZip archives may carry an embedded Zstd dictionary in a leading
+            // skippable frame; extraction/list/verify auto-detect it here.
+            let (dict, reader) = crate::dict::read_embedded_dict(buf)?;
+            let dec = zstd::stream::read::Decoder::with_dictionary(
+                reader,
+                dict.as_deref().unwrap_or(&[]),
+            )
+            .map_err(|e| HyperError::Codec(format!("Zstd decoder init failed: {e}")))?;
             Ok(Box::new(dec))
         }
         ArchiveFormat::TarXz | ArchiveFormat::Xz => Ok(Box::new(xz2::read::XzDecoder::new(buf))),
@@ -225,9 +231,6 @@ pub fn create_tar_or_stream(
         }
     }
 
-    let out_file = File::create(output_path)?;
-    let buf_writer = BufWriter::with_capacity(512 * 1024, out_file);
-
     let total_input_bytes: u64 = files.iter().filter(|f| !f.is_dir).map(|f| f.size).sum();
 
     let level = opts.level.unwrap_or(match format {
@@ -279,6 +282,65 @@ pub fn create_tar_or_stream(
         None
     };
 
+    // Optional Zstd custom dictionary (auto-sampled & trained from small similar inputs).
+    // Only applies to `.tar.zst` / `.zst` streams; the trained dictionary is embedded in a
+    // leading Zstd skippable frame so extraction needs no extra flags.
+    let zstd_dict: Option<Vec<u8>> =
+        if opts.zstd_dict && matches!(format, ArchiveFormat::TarZst | ArchiveFormat::Zst) {
+            crate::dict::train_dictionary(
+                files,
+                opts.zstd_dict_max_size
+                    .map(|v| v as usize)
+                    .unwrap_or(crate::dict::DEFAULT_ZSTD_DICT_BYTES),
+                cancel,
+            )?
+        } else {
+            None
+        };
+
+    // Optional TAR hard-link dedup: hash all regular files in parallel with BLAKE3,
+    // then write byte-identical copies after the first occurrence as TAR hard links.
+    let hardlink_plan: Option<Vec<Option<String>>> =
+        if opts.tar_hardlink_dedup && is_tar_family(format) {
+            let hashes: Vec<Option<[u8; 32]>> = files
+                .par_iter()
+                .map(|f| {
+                    if f.is_dir || f.size == 0 {
+                        None
+                    } else {
+                        crate::composition::hash_file_blake3(&f.disk_path).ok()
+                    }
+                })
+                .collect();
+            let mut seen: std::collections::HashMap<[u8; 32], String> =
+                std::collections::HashMap::new();
+            let mut plan = Vec::with_capacity(files.len());
+            for (idx, item) in files.iter().enumerate() {
+                if item.is_dir || item.size == 0 {
+                    plan.push(None);
+                    continue;
+                }
+                match hashes.get(idx).copied().flatten() {
+                    Some(hash) => {
+                        if let Some(first) = seen.get(&hash) {
+                            plan.push(Some(first.clone()));
+                        } else {
+                            let name = item.archive_path.replace('\\', "/");
+                            seen.insert(hash, name);
+                            plan.push(None);
+                        }
+                    }
+                    None => plan.push(None),
+                }
+            }
+            Some(plan)
+        } else {
+            None
+        };
+
+    let out_file = File::create(output_path)?;
+    let buf_writer = BufWriter::with_capacity(512 * 1024, out_file);
+
     if is_single_stream_format(format) {
         let first_file = files.iter().find(|f| !f.is_dir).ok_or_else(|| {
             HyperError::InvalidArgument("No input file for single-stream compression".into())
@@ -300,8 +362,10 @@ pub fn create_tar_or_stream(
             level,
             threads,
             zstd_ldm_window,
+            zstd_dict.as_deref(),
             total_input_bytes,
             opts.core_mode,
+            cancel,
         )?;
         let mut buf = vec![0u8; 512 * 1024];
         loop {
@@ -324,8 +388,10 @@ pub fn create_tar_or_stream(
         level,
         threads,
         zstd_ldm_window,
+        zstd_dict.as_deref(),
         total_input_bytes,
         opts.core_mode,
+        cancel,
     )?;
     let mut tar_builder = tar::Builder::new(encoder);
 
@@ -336,7 +402,30 @@ pub fn create_tar_or_stream(
     for (idx, item) in files.iter().enumerate() {
         cancel.check()?;
         let arc_name = item.archive_path.replace('\\', "/");
-        if opts.privacy_mode {
+        let link_target = hardlink_plan
+            .as_ref()
+            .and_then(|plan| plan.get(idx))
+            .and_then(|t| t.as_deref());
+        if let Some(target) = link_target {
+            // Hard link to an earlier identical entry: no payload bytes are written.
+            let mut header = tar::Header::new_gnu();
+            if opts.privacy_mode {
+                header.set_mtime(0);
+                header.set_uid(0);
+                header.set_gid(0);
+                let _ = header.set_username("");
+                let _ = header.set_groupname("");
+                header.set_mode(0o644);
+            } else if let Ok(meta) = std::fs::metadata(&item.disk_path) {
+                header.set_metadata(&meta);
+            } else {
+                header.set_mode(0o644);
+            }
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            tar_builder.append_link(&mut header, &arc_name, Path::new(target))?;
+            processed_bytes += item.size;
+        } else if opts.privacy_mode {
             let mut header = tar::Header::new_gnu();
             header.set_mtime(0);
             header.set_uid(0);
@@ -449,6 +538,7 @@ struct ParallelGzipWriter<W: Write> {
     threads: usize,
     core_mode: CoreMode,
     pool: Option<rayon::ThreadPool>,
+    cancel: CancelToken,
     chunk_bytes: usize,
     cur: Vec<u8>,
     pending: Vec<Vec<u8>>,
@@ -466,6 +556,7 @@ impl<W: Write> ParallelGzipWriter<W> {
         threads: usize,
         core_mode: CoreMode,
         total_input_bytes: u64,
+        cancel: CancelToken,
     ) -> HyperResult<Self> {
         // Standard Gzip header: magic, CM=deflate, no flags, zero mtime, XFL=0, OS=unknown.
         inner.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff])?;
@@ -477,6 +568,7 @@ impl<W: Write> ParallelGzipWriter<W> {
             threads: workers,
             core_mode,
             pool: None,
+            cancel,
             chunk_bytes,
             cur: Vec::with_capacity(chunk_bytes),
             pending: Vec::with_capacity(workers),
@@ -520,7 +612,12 @@ impl<W: Write> ParallelGzipWriter<W> {
 
         let results: Vec<HyperResult<Vec<u8>>> = if chunks.len() > 1 && self.threads > 1 {
             if self.pool.is_none() {
-                self.pool = build_hybrid_thread_pool(Some(self.threads), self.core_mode).ok();
+                self.pool = crate::scheduler::build_hybrid_thread_pool_with_control(
+                    Some(self.threads),
+                    self.core_mode,
+                    &self.cancel,
+                )
+                .ok();
             }
             if let Some(pool) = &self.pool {
                 pool.install(|| {
@@ -600,11 +697,140 @@ impl<W: Write> Write for ParallelGzipWriter<W> {
     }
 }
 
+/// Chunk bounds for liblzma's multithreaded .xz block pipeline. Each worker
+/// compresses whole independent blocks, so block size directly trades ratio
+/// against parallelism on large `.tar.xz` streams.
+const XZ_MT_BLOCK_MIN_BYTES: u64 = 1024 * 1024;
+const XZ_MT_BLOCK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const XZ_MT_WORKERS_MAX: u32 = 32;
+const XZ_OUT_BUF_BYTES: usize = 256 * 1024;
+
+/// LZMA2 dictionary size used by liblzma's level presets 0..=9.
+fn xz_dict_bytes_for_level(level: u32) -> u64 {
+    match level {
+        0 => 256 * 1024,
+        1 => 1 << 20,
+        2 => 2 << 20,
+        3 | 4 => 4 << 20,
+        5 | 6 => 8 << 20,
+        7 => 16 << 20,
+        8 => 32 << 20,
+        _ => 64 << 20,
+    }
+}
+
+fn adaptive_xz_block_bytes(level: u32, total_input_bytes: u64, workers: u32) -> u64 {
+    let dict = xz_dict_bytes_for_level(level);
+    // liblzma's own default when block_size=0 is 3 * dict_size (at least 1 MiB).
+    // Cap it so every worker gets multiple blocks on huge inputs without exploding RAM.
+    let auto = dict
+        .saturating_mul(3)
+        .clamp(XZ_MT_BLOCK_MIN_BYTES, XZ_MT_BLOCK_MAX_BYTES);
+    // Aim for ~3 blocks per worker so the tail does not leave cores idle.
+    let target = total_input_bytes / (workers.max(1) as u64 * 3).max(1);
+    let aligned = (target & !(64 * 1024 - 1)).max(XZ_MT_BLOCK_MIN_BYTES);
+    aligned
+        .min(auto)
+        .clamp(XZ_MT_BLOCK_MIN_BYTES, XZ_MT_BLOCK_MAX_BYTES)
+}
+
+/// Multi-threaded .xz writer backed by liblzma's `lzma_stream_encoder_mt`.
+/// Produces one standard .xz stream containing independent LZMA2 blocks
+/// compressed in parallel (identical container to `xz -T0`), so every existing
+/// `.xz` decoder keeps working unchanged.
+struct ParallelXzWriter<W: Write> {
+    inner: W,
+    stream: xz2::stream::Stream,
+    outbuf: Vec<u8>,
+    cancel: CancelToken,
+}
+
+impl<W: Write> ParallelXzWriter<W> {
+    fn new(
+        inner: W,
+        level: u32,
+        threads: usize,
+        total_input_bytes: u64,
+        cancel: CancelToken,
+    ) -> HyperResult<Self> {
+        let lv = level.min(9);
+        let workers = (threads.max(1) as u32).min(XZ_MT_WORKERS_MAX);
+        let stream = if workers > 1 {
+            let block_size = adaptive_xz_block_bytes(lv, total_input_bytes, workers);
+            let mut builder = xz2::stream::MtStreamBuilder::new();
+            builder
+                .threads(workers)
+                .block_size(block_size)
+                // Short timeout keeps reset loops returning so cancellation stays responsive.
+                .timeout_ms(100)
+                .preset(lv)
+                .check(xz2::stream::Check::Crc64);
+            builder.encoder().map_err(|e| {
+                HyperError::Codec(format!("XZ multithreaded encoder init failed: {e}"))
+            })?
+        } else {
+            xz2::stream::Stream::new_easy_encoder(lv, xz2::stream::Check::Crc64)
+                .map_err(|e| HyperError::Codec(format!("XZ encoder init failed: {e}")))?
+        };
+        Ok(Self {
+            inner,
+            stream,
+            outbuf: Vec::with_capacity(XZ_OUT_BUF_BYTES),
+            cancel,
+        })
+    }
+
+    fn drive(&mut self, mut input: &[u8], action: xz2::stream::Action) -> std::io::Result<()> {
+        let is_finish = matches!(action, xz2::stream::Action::Finish);
+        loop {
+            self.cancel
+                .check()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.outbuf.clear();
+            let before_in = self.stream.total_in();
+            let status = self
+                .stream
+                .process_vec(input, &mut self.outbuf, action)
+                .map_err(|e| std::io::Error::other(format!("XZ encode failed: {e}")))?;
+            if !self.outbuf.is_empty() {
+                self.inner.write_all(&self.outbuf)?;
+            }
+            let consumed = (self.stream.total_in() - before_in) as usize;
+            input = &input[consumed.min(input.len())..];
+            let done = if is_finish {
+                status == xz2::stream::Status::StreamEnd
+            } else {
+                input.is_empty()
+            };
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    fn finish(mut self) -> HyperResult<W> {
+        self.drive(&[], xz2::stream::Action::Finish)?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ParallelXzWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.drive(buf, xz2::stream::Action::Run)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 enum StreamEncoder<W: Write> {
     Raw(W),
     Gzip(ParallelGzipWriter<W>),
     Zstd(zstd::stream::write::Encoder<'static, W>),
-    Xz(xz2::write::XzEncoder<W>),
+    Xz(ParallelXzWriter<W>),
     Bzip2(bzip2::write::BzEncoder<W>),
     Lz4(lz4_flex::frame::FrameEncoder<W>),
     Brotli(Box<brotli::CompressorWriter<W>>),
@@ -649,8 +875,7 @@ impl<W: Write> StreamEncoder<W> {
                 inner.flush()?;
             }
             Self::Xz(w) => {
-                let mut inner = w.finish()?;
-                inner.flush()?;
+                let _inner = w.finish()?;
             }
             Self::Bzip2(w) => {
                 let mut inner = w.finish()?;
@@ -672,14 +897,17 @@ impl<W: Write> StreamEncoder<W> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_stream_encoder<W: Write>(
     writer: W,
     format: ArchiveFormat,
     level: i32,
     threads: u32,
     zstd_ldm_window: Option<u32>,
+    zstd_dict: Option<&[u8]>,
     total_input_bytes: u64,
     core_mode: CoreMode,
+    cancel: &CancelToken,
 ) -> HyperResult<StreamEncoder<W>> {
     match format {
         ArchiveFormat::Tar => Ok(StreamEncoder::Raw(writer)),
@@ -691,23 +919,43 @@ fn make_stream_encoder<W: Write>(
                 threads.max(1) as usize,
                 core_mode,
                 total_input_bytes,
+                cancel.clone(),
             )?))
         }
         ArchiveFormat::TarZst | ArchiveFormat::Zst => {
             let lv = level.clamp(1, 22);
-            let mut enc = zstd::stream::write::Encoder::new(writer, lv)
-                .map_err(|e| HyperError::Codec(format!("Zstd encoder init failed: {e}")))?;
+            let mut writer = writer;
+            if let Some(dict) = zstd_dict {
+                // Embed the dictionary in a standard Zstd skippable frame before the frame data.
+                crate::dict::write_dict_frame(&mut writer, dict)
+                    .map_err(|e| crate::dict::dict_err("Zstd dictionary embed failed", e))?;
+            }
+            let mut enc = match zstd_dict {
+                Some(dict) => zstd::stream::write::Encoder::with_dictionary(writer, lv, dict),
+                None => zstd::stream::write::Encoder::new(writer, lv),
+            }
+            .map_err(|e| HyperError::Codec(format!("Zstd encoder init failed: {e}")))?;
             // Enable native multi-threaded Zstd frame compression!
             let _ = enc.multithread(threads.clamp(1, 64));
-            if let Some(window_log) = zstd_ldm_window {
-                let _ = enc.window_log(window_log);
-                let _ = enc.long_distance_matching(true);
+            // Long-distance matching is unnecessary (and potentially costly) when a
+            // dictionary already supplies cross-file matches for small inputs.
+            if zstd_dict.is_none() {
+                if let Some(window_log) = zstd_ldm_window {
+                    let _ = enc.window_log(window_log);
+                    let _ = enc.long_distance_matching(true);
+                }
             }
             Ok(StreamEncoder::Zstd(enc))
         }
         ArchiveFormat::TarXz | ArchiveFormat::Xz => {
             let lv = level.clamp(0, 9) as u32;
-            Ok(StreamEncoder::Xz(xz2::write::XzEncoder::new(writer, lv)))
+            Ok(StreamEncoder::Xz(ParallelXzWriter::new(
+                writer,
+                lv,
+                threads.max(1) as usize,
+                total_input_bytes,
+                cancel.clone(),
+            )?))
         }
         ArchiveFormat::TarBz2 | ArchiveFormat::Bz2 => {
             let lv = level.clamp(1, 9) as u32;
@@ -856,7 +1104,50 @@ pub fn extract_tar_or_stream(
             continue;
         }
 
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type.is_hard_link() {
+            if let Some(link_bytes) = item.link_name_bytes() {
+                let target = decode_filename(&link_bytes, opts.encoding, None);
+                validate_symlink_target(&decoded, &target, &opts.security)?;
+                let Some(out_path) = policy.resolve(&out_path) else {
+                    skipped_existing += 1;
+                    continue;
+                };
+                let target_rel = target.replace('\\', "/");
+                let target_rel = target_rel.trim_start_matches('/');
+                let target_out = sanitize_archive_path(target_rel, dest_root, &opts.security)?;
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if out_path.exists() {
+                    let _ = std::fs::remove_file(&out_path);
+                }
+                match std::fs::hard_link(&target_out, &out_path) {
+                    Ok(()) => {
+                        extracted_files += 1;
+                        if let Ok(meta) = std::fs::metadata(&out_path) {
+                            total_bytes = total_bytes.saturating_add(meta.len());
+                        }
+                    }
+                    Err(e) => {
+                        // Fallback for filesystems without hard-link support: copy the target.
+                        if std::fs::copy(&target_out, &out_path).is_ok() {
+                            extracted_files += 1;
+                            if let Ok(meta) = std::fs::metadata(&out_path) {
+                                total_bytes = total_bytes.saturating_add(meta.len());
+                            }
+                        } else {
+                            warnings.push(format!(
+                                "Hardlink '{}' -> '{}' could not be created: {e}",
+                                decoded, target
+                            ));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if entry_type.is_symlink() {
             if let Some(link_bytes) = item.link_name_bytes() {
                 let target = decode_filename(&link_bytes, opts.encoding, None);
                 validate_symlink_target(&decoded, &target, &opts.security)?;
@@ -1149,13 +1440,20 @@ pub fn modify_tar(
     }
     rebuilt.extend_from_slice(add_files);
 
+    let mut create_opts = opts.clone();
+    if matches!(format, ArchiveFormat::TarZst | ArchiveFormat::Zst)
+        && crate::dict::has_embedded_dict(archive_path)
+    {
+        // Preserve Zstd custom dictionary usage across modify/delete rebuilds.
+        create_opts.zstd_dict = true;
+    }
     let tmp_out = archive_path.with_extension("tar.hzip_tmp");
     let create_prog = crate::progress::scale_progress(progress, "modify", 50.0, 50.0);
     create_tar_or_stream(
         &tmp_out,
         format,
         &rebuilt,
-        opts,
+        &create_opts,
         cancel,
         create_prog.as_ref(),
     )?;
@@ -1244,13 +1542,19 @@ pub fn rename_tar_entries(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let mut create_opts = opts.clone();
+    if matches!(format, ArchiveFormat::TarZst | ArchiveFormat::Zst)
+        && crate::dict::has_embedded_dict(archive_path)
+    {
+        create_opts.zstd_dict = true;
+    }
     let mut tmp_out = tempfile::NamedTempFile::new_in(parent)?;
     let create_prog = crate::progress::scale_progress(progress, "rename", 50.0, 50.0);
     create_tar_or_stream(
         tmp_out.path(),
         format,
         &rebuilt,
-        opts,
+        &create_opts,
         cancel,
         create_prog.as_ref(),
     )?;

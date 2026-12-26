@@ -1,4 +1,5 @@
 use crate::error::HyperResult;
+use crate::types::CancelToken;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -121,15 +122,26 @@ pub(super) fn md5_bytes(data: &[u8]) -> [u8; 16] {
 }
 
 pub(super) fn md5_file(path: &Path) -> HyperResult<[u8; 16]> {
+    let cancel = CancelToken::new();
+    md5_file_with_cancel(path, &cancel, |_| {})
+}
+
+pub(super) fn md5_file_with_cancel(
+    path: &Path,
+    cancel: &CancelToken,
+    mut on_bytes: impl FnMut(u64),
+) -> HyperResult<[u8; 16]> {
     let mut f = File::open(path)?;
     let mut h = Md5::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        cancel.check()?;
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
+        on_bytes(n as u64);
     }
     Ok(h.finalize())
 }

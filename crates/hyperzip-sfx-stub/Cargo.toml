@@ -1,0 +1,42 @@
+[package]
+name = "hyperzip-sfx-stub"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Minimal Win32 GUI stub embedded into HyperZip self-extracting (.exe) archives"
+
+[[bin]]
+name = "hyperzip-sfx-stub"
+path = "src/main.rs"
+
+[dependencies]
+# The stub only needs to unpack a ZIP / 7z payload, so it links the *minimal*
+# engine: no MSI / NSIS / Inno stack, no TAR family, no disk-image parsers,
+# no D3D12 PAR2 backend and no signing / updater code.
+# NOTE: build this crate on its own (`cargo build -p hyperzip-sfx-stub`);
+# building it together with the GUI/CLI would re-unify the feature set.
+#
+# The path is spelled out instead of inherited from `[workspace.dependencies]`:
+# Cargo ignores `default-features = false` on an inherited workspace dependency
+# (it needs Rust 1.99 + edition 2024), which would silently pull the full
+# feature set back in and defeat the whole trimming.
+hyperzip-core = { path = "../hyperzip-core", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

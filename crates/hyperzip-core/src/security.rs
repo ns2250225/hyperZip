@@ -592,6 +592,155 @@ impl SecurityPolicy {
     }
 }
 
+/// Detected encryption strength of an opened archive.
+///
+/// Traditional ZipCrypto (PKWARE) is trivially crackable with modern hardware
+/// and must be surfaced as a risk; AES-128/192/256 is considered strong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArchiveEncryption {
+    /// No encrypted entries.
+    #[default]
+    None,
+    /// Traditional ZipCrypto (weak — warn the user).
+    ZipCrypto,
+    /// AES-128 (still strong, but below the recommended AES-256).
+    Aes128,
+    /// AES-192.
+    Aes192,
+    /// AES-256 (recommended).
+    Aes256,
+    /// Encrypted with an algorithm we cannot classify.
+    Unknown,
+}
+
+impl ArchiveEncryption {
+    /// True when the archive uses traditional ZipCrypto (fast to crack).
+    pub fn is_weak(&self) -> bool {
+        matches!(self, Self::ZipCrypto)
+    }
+
+    /// True when at least some entries are encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Classify the encryption strength of an opened archive from its entry list.
+///
+/// ZIP: AES-encrypted entries report method `Aes`; everything else that is
+/// flagged encrypted is traditional ZipCrypto. 7z always uses AES-256 when
+/// encrypted. Other containers report `Unknown` when encrypted.
+pub fn detect_archive_encryption(
+    format: crate::types::ArchiveFormat,
+    has_encrypted_entries: bool,
+    entries: &[crate::types::ArchiveEntry],
+) -> ArchiveEncryption {
+    if !has_encrypted_entries && !entries.iter().any(|e| e.encrypted) {
+        return ArchiveEncryption::None;
+    }
+    use crate::types::ArchiveFormat as F;
+    match format {
+        F::Zip => {
+            let mut has_aes = false;
+            let mut has_zipcrypto = false;
+            for e in entries.iter().filter(|e| e.encrypted) {
+                let m = e.method.trim();
+                if m.eq_ignore_ascii_case("aes")
+                    || m.eq_ignore_ascii_case("aes-128")
+                    || m.eq_ignore_ascii_case("aes-192")
+                    || m.eq_ignore_ascii_case("aes-256")
+                {
+                    has_aes = true;
+                } else {
+                    // Deflated / Stored / Zstd / Bzip2 … + encrypted flag = ZipCrypto
+                    has_zipcrypto = true;
+                }
+            }
+            if has_zipcrypto {
+                ArchiveEncryption::ZipCrypto
+            } else if has_aes {
+                // ZIP AES extra field strength is not always surfaced in `method`;
+                // the project only writes AES-256, so treat AES as AES-256.
+                ArchiveEncryption::Aes256
+            } else {
+                ArchiveEncryption::ZipCrypto
+            }
+        }
+        F::SevenZ => ArchiveEncryption::Aes256,
+        F::Rar => ArchiveEncryption::Aes256,
+        _ => ArchiveEncryption::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod encryption_tests {
+    use super::*;
+    use crate::types::{ArchiveEntry, ArchiveFormat};
+
+    fn entry(encrypted: bool, method: &str) -> ArchiveEntry {
+        ArchiveEntry {
+            index: 0,
+            path: "a.txt".into(),
+            raw_name: b"a.txt".to_vec(),
+            is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
+            size: 1,
+            compressed_size: 1,
+            modified: None,
+            crc32: Some(0),
+            encrypted,
+            method: method.into(),
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn detects_plain_archive() {
+        let e = entry(false, "Deflated");
+        assert_eq!(
+            detect_archive_encryption(ArchiveFormat::Zip, false, &[e]),
+            ArchiveEncryption::None
+        );
+    }
+
+    #[test]
+    fn detects_zipcrypto() {
+        let e = entry(true, "Deflated");
+        let enc = detect_archive_encryption(ArchiveFormat::Zip, true, &[e]);
+        assert!(enc.is_weak());
+        assert_eq!(enc, ArchiveEncryption::ZipCrypto);
+    }
+
+    #[test]
+    fn detects_zip_aes() {
+        let e = entry(true, "Aes");
+        assert_eq!(
+            detect_archive_encryption(ArchiveFormat::Zip, true, &[e]),
+            ArchiveEncryption::Aes256
+        );
+    }
+
+    #[test]
+    fn mixed_zip_reports_weak() {
+        let entries = vec![entry(true, "Aes"), entry(true, "Stored")];
+        assert_eq!(
+            detect_archive_encryption(ArchiveFormat::Zip, true, &entries),
+            ArchiveEncryption::ZipCrypto
+        );
+    }
+
+    #[test]
+    fn sevenz_is_aes256() {
+        let e = entry(true, "7z");
+        assert_eq!(
+            detect_archive_encryption(ArchiveFormat::SevenZ, true, &[e]),
+            ArchiveEncryption::Aes256
+        );
+    }
+}
+
 #[cfg(test)]
 mod risk_visibility_tests {
     use super::*;

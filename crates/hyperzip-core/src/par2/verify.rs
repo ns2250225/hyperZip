@@ -1,7 +1,9 @@
-use super::md5::{md5_bytes, md5_file};
+use super::md5::{md5_bytes, md5_file_with_cancel};
 use super::parse::{load_par2_set, FileDescInfo, ParsedSet, SliceChecksum};
+use super::util::Par2Progress;
 use crate::error::{HyperError, HyperResult};
 use crate::security::{sanitize_archive_path, SecurityPolicy};
+use crate::types::{CancelToken, ProgressCallback};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -38,13 +40,24 @@ pub struct Par2VerifyReport {
 /// `par2_path` may be the `.par2` index file, any `.vol*.par2` volume, or one
 /// of the protected data files (sibling `.par2` files are discovered automatically).
 pub fn verify_par2(par2_path: &Path) -> HyperResult<Par2VerifyReport> {
-    let set = load_par2_set(par2_path)?;
+    let cancel = CancelToken::new();
+    verify_par2_with_progress(par2_path, &cancel, None)
+}
+
+/// Verify the data files belonging to a PAR2 set with cancellation and progress reporting.
+pub fn verify_par2_with_progress(
+    par2_path: &Path,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<Par2VerifyReport> {
+    cancel.check()?;
+    let set = load_par2_set(par2_path, cancel)?;
     let base_dir = par2_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let state = analyze_set(&set, &base_dir)?;
+    let state = analyze_set(&set, &base_dir, cancel, progress)?;
     Ok(state.report(par2_path.to_path_buf(), &set))
 }
 
@@ -107,13 +120,31 @@ impl SetAnalysis {
     }
 }
 
-pub(super) fn analyze_set(set: &ParsedSet, base_dir: &Path) -> HyperResult<SetAnalysis> {
+pub(super) fn analyze_set(
+    set: &ParsedSet,
+    base_dir: &Path,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<SetAnalysis> {
     let mut files = Vec::with_capacity(set.main_file_ids.len());
     let mut total_slices = 0usize;
     let mut intact_slices = 0usize;
     let mut missing = Vec::new();
     let policy = SecurityPolicy::default();
-    for file_id in &set.main_file_ids {
+    let total_bytes: u64 = set
+        .main_file_ids
+        .iter()
+        .filter_map(|id| set.filedesc.get(id).map(|info| info.length))
+        .sum();
+    let reporter = Par2Progress::new(
+        progress,
+        "par2-verify",
+        set.main_file_ids.len().max(1),
+        total_bytes.max(1),
+    );
+    let mut bytes_done = 0u64;
+    for (file_num, file_id) in set.main_file_ids.iter().enumerate() {
+        cancel.check()?;
         let info = set.filedesc.get(file_id).ok_or_else(|| {
             HyperError::CorruptedArchive(format!(
                 "PAR2 set is missing FileDesc for file {}",
@@ -126,8 +157,14 @@ pub(super) fn analyze_set(set: &ParsedSet, base_dir: &Path) -> HyperResult<SetAn
         let disk_path = sanitize_archive_path(&info.name, base_dir, &policy)?;
         let exists = disk_path.is_file();
         let expected_slices = info.length.div_ceil(set.slice_size) as usize;
-        let intact = if expected_slices == 0 {
-            Vec::new()
+        let (intact, full_ok) = if expected_slices == 0 {
+            let ok = exists
+                && std::fs::metadata(&disk_path)
+                    .map(|m| m.len())
+                    .unwrap_or(u64::MAX)
+                    == info.length
+                && md5_file_with_cancel(&disk_path, cancel, |_| {})? == info.md5_full;
+            (Vec::new(), ok)
         } else if exists && checks.len() < expected_slices {
             return Err(HyperError::CorruptedArchive(format!(
                 "PAR2 IFSC for '{}' has {} entries, expected {expected_slices}",
@@ -135,16 +172,19 @@ pub(super) fn analyze_set(set: &ParsedSet, base_dir: &Path) -> HyperResult<SetAn
                 checks.len()
             )));
         } else if exists {
-            scan_slices(&disk_path, info, checks, set.slice_size)?
+            let mut file_bytes = 0u64;
+            let res = scan_slices(&disk_path, info, checks, set.slice_size, cancel, |chunk| {
+                file_bytes = file_bytes.saturating_add(chunk);
+                let cur = bytes_done.saturating_add(file_bytes).min(total_bytes);
+                reporter.emit(info.name.clone(), file_num, cur);
+            })?;
+            bytes_done = bytes_done.saturating_add(info.length);
+            res
         } else {
-            vec![false; expected_slices]
+            bytes_done = bytes_done.saturating_add(info.length);
+            (vec![false; expected_slices], false)
         };
-        let full_ok = exists
-            && std::fs::metadata(&disk_path)
-                .map(|m| m.len())
-                .unwrap_or(u64::MAX)
-                == info.length
-            && md5_file(&disk_path)? == info.md5_full;
+        reporter.emit(info.name.clone(), file_num + 1, bytes_done.min(total_bytes));
         let file_idx = files.len();
         for (s, ok) in intact.iter().enumerate() {
             total_slices += 1;
@@ -173,19 +213,23 @@ pub(super) fn analyze_set(set: &ParsedSet, base_dir: &Path) -> HyperResult<SetAn
     })
 }
 
-/// Compute per-slice intact flags for an existing file of arbitrary length.
+/// Compute per-slice intact flags and full-file MD5 status for an existing file.
 fn scan_slices(
     disk_path: &Path,
     info: &FileDescInfo,
     checks: &[SliceChecksum],
     slice_size: u64,
-) -> HyperResult<Vec<bool>> {
+    cancel: &CancelToken,
+    mut on_bytes: impl FnMut(u64),
+) -> HyperResult<(Vec<bool>, bool)> {
     let expected_slices = info.length.div_ceil(slice_size) as usize;
-    // Fast path: complete, unmodified file.
-    if let Ok(meta) = std::fs::metadata(disk_path) {
-        if meta.len() == info.length && md5_file(disk_path)? == info.md5_full {
-            return Ok(vec![true; expected_slices]);
-        }
+    let size_matches = std::fs::metadata(disk_path)
+        .map(|m| m.len())
+        .unwrap_or(u64::MAX)
+        == info.length;
+    // Fast path: complete, unmodified file (avoids reading the file twice).
+    if size_matches && md5_file_with_cancel(disk_path, cancel, &mut on_bytes)? == info.md5_full {
+        return Ok((vec![true; expected_slices], true));
     }
     let mut f = File::open(disk_path)?;
     let file_len = f.metadata()?.len();
@@ -193,6 +237,7 @@ fn scan_slices(
     let mut buf = vec![0u8; slice_usize];
     let mut out = vec![false; expected_slices];
     for (i, slot) in out.iter_mut().enumerate() {
+        cancel.check()?;
         let offset = (i as u64).saturating_mul(slice_size);
         if offset >= file_len {
             break;
@@ -201,6 +246,7 @@ fn scan_slices(
         f.seek(SeekFrom::Start(offset))?;
         let mut got = 0usize;
         while got < want {
+            cancel.check()?;
             let n = f.read(&mut buf[got..want])?;
             if n == 0 {
                 break;
@@ -219,5 +265,5 @@ fn scan_slices(
             *slot = chk.md5 == md5 && chk.crc32 == crc;
         }
     }
-    Ok(out)
+    Ok((out, false))
 }

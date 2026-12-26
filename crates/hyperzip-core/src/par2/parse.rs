@@ -1,6 +1,7 @@
 use super::md5::md5_bytes;
 use super::packet::{PKT_MAGIC, TYPE_FILEDESC, TYPE_IFSC, TYPE_MAIN, TYPE_RECV};
 use crate::error::{HyperError, HyperResult};
+use crate::types::CancelToken;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -31,9 +32,15 @@ pub(super) struct ParsedSet {
     pub(super) source_files: Vec<PathBuf>,
 }
 
-fn find_magic(f: &mut File, file_len: u64, mut pos: u64) -> HyperResult<Option<u64>> {
+fn find_magic(
+    f: &mut File,
+    file_len: u64,
+    mut pos: u64,
+    cancel: &CancelToken,
+) -> HyperResult<Option<u64>> {
     let mut window = [0u8; 64 * 1024];
     while pos + 8 <= file_len {
+        cancel.check()?;
         f.seek(SeekFrom::Start(pos))?;
         let n = f.read(&mut window)?;
         if n < 8 {
@@ -50,18 +57,19 @@ fn find_magic(f: &mut File, file_len: u64, mut pos: u64) -> HyperResult<Option<u
     Ok(None)
 }
 
-fn parse_par2_file(path: &Path, set: &mut ParsedSet) -> HyperResult<()> {
+fn parse_par2_file(path: &Path, set: &mut ParsedSet, cancel: &CancelToken) -> HyperResult<()> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
     let mut pos = 0u64;
     while pos + 64 <= file_len {
+        cancel.check()?;
         let mut header = [0u8; 64];
         f.seek(SeekFrom::Start(pos))?;
         if f.read_exact(&mut header).is_err() {
             break;
         }
         if &header[0..8] != PKT_MAGIC {
-            if let Some(next) = find_magic(&mut f, file_len, pos + 1)? {
+            if let Some(next) = find_magic(&mut f, file_len, pos + 1, cancel)? {
                 set.damaged_packets += 1;
                 pos = next;
                 continue;
@@ -71,7 +79,7 @@ fn parse_par2_file(path: &Path, set: &mut ParsedSet) -> HyperResult<()> {
         let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
         if len < 64 || len % 4 != 0 || pos.checked_add(len).is_none_or(|e| e > file_len) {
             set.damaged_packets += 1;
-            if let Some(next) = find_magic(&mut f, file_len, pos + 1)? {
+            if let Some(next) = find_magic(&mut f, file_len, pos + 1, cancel)? {
                 pos = next;
                 continue;
             }
@@ -87,7 +95,7 @@ fn parse_par2_file(path: &Path, set: &mut ParsedSet) -> HyperResult<()> {
         let computed = md5_bytes(&pkt[32..]);
         if stored_hash != computed {
             set.damaged_packets += 1;
-            if let Some(next) = find_magic(&mut f, file_len, pos + 4)? {
+            if let Some(next) = find_magic(&mut f, file_len, pos + 4, cancel)? {
                 pos = next;
                 continue;
             }
@@ -251,7 +259,8 @@ fn discover_par2_files(input: &Path) -> HyperResult<Vec<PathBuf>> {
     Ok(found)
 }
 
-pub(super) fn load_par2_set(par2_path: &Path) -> HyperResult<ParsedSet> {
+pub(super) fn load_par2_set(par2_path: &Path, cancel: &CancelToken) -> HyperResult<ParsedSet> {
+    cancel.check()?;
     let files = discover_par2_files(par2_path)?;
     let files = if files.is_empty() {
         if par2_path.exists() {
@@ -267,7 +276,8 @@ pub(super) fn load_par2_set(par2_path: &Path) -> HyperResult<ParsedSet> {
     };
     let mut set = ParsedSet::default();
     for f in &files {
-        parse_par2_file(f, &mut set)?;
+        cancel.check()?;
+        parse_par2_file(f, &mut set, cancel)?;
     }
     set.source_files = files;
     if set.slice_size == 0 || set.main_file_ids.is_empty() {

@@ -153,6 +153,8 @@ pub(super) fn verify_zip_entries(
         let cancel = cancel.clone();
         let progress = progress.cloned();
         handles.push(std::thread::spawn(move || {
+            let topo = hyperzip_win::cpu::detect_cpu_topology();
+            let _thread_guard = cancel.thread_registration_guard(&topo);
             verify_zip_chunk(
                 &path,
                 &opts,

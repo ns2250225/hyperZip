@@ -6,32 +6,82 @@ authors.workspace = true
 license-file.workspace = true
 description = "HyperZip core compression, extraction, pipeline, recovery, encoding, and security engine"
 
+[features]
+default = ["full"]
+
+# Everything HyperZip Desktop / `hzip` CLI ship with.
+full = [
+    "format-tar",
+    "format-readonly",
+    "format-images",
+    "format-installers",
+    "par2-gpu",
+    "mount",
+    "updater",
+    "sign",
+    "sfx-build",
+]
+
+# `.tar` / `.tar.*` family plus the single-stream codecs behind it
+# (gzip / zstd / xz / bzip2 / brotli / lz4) and the Zstd custom dictionary.
+format-tar = ["dep:tar", "dep:xz2", "dep:lz4_flex", "dep:brotli"]
+# Read-only legacy archives: RAR / CAB / LZH / AR / DEB / CPIO / RPM.
+format-readonly = ["dep:unrar", "dep:delharc", "dep:ar", "dep:cab", "dep:xz2"]
+# Disk images: ISO / WIM / DMG (UDIF) / VHD / VHDX (+ LZFSE, UDF, FAT/exFAT/NTFS).
+format-images = ["dep:cab", "dep:lzxd"]
+# Windows Installer packages: MSI / MSP / MST, NSIS and Inno Setup.
+format-installers = [
+    "dep:cab",
+    "dep:cfb",
+    "dep:nsis-parser",
+    "dep:inno",
+    "dep:lzma-rust2",
+    "dep:uuid",
+]
+# PAR2 recovery sets with DX12 GPU acceleration (adds the D3D12 bindings).
+par2-gpu = ["dep:windows"]
+# WinFsp read-only drive mounts.
+mount = []
+# Signed auto-update manifests and download/apply pipeline.
+updater = []
+# Unified file signing (Ed25519 / ECDSA P-256 / SM2).
+sign = ["dep:ed25519-dalek", "dep:p256", "dep:sm2"]
+# Building self-extracting `.exe` packages (PE resource rewriting + payload tailing).
+sfx-build = []
+
 [dependencies]
 hyperzip-win.workspace = true
 zip.workspace = true
 sevenz-rust2.workspace = true
-tar.workspace = true
-flate2.workspace = true
 libdeflater.workspace = true
+
+tar = { workspace = true, optional = true }
+flate2.workspace = true
 zstd.workspace = true
-xz2.workspace = true
+xz2 = { workspace = true, optional = true }
 bzip2.workspace = true
-lz4_flex.workspace = true
-brotli.workspace = true
-cab.workspace = true
-lzxd.workspace = true
-nsis-parser.workspace = true
-inno.workspace = true
-cfb.workspace = true
-ar.workspace = true
-delharc.workspace = true
-unrar.workspace = true
+lz4_flex = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+cab = { workspace = true, optional = true }
+lzxd = { workspace = true, optional = true }
+nsis-parser = { workspace = true, optional = true }
+inno = { workspace = true, optional = true }
+cfb = { workspace = true, optional = true }
+ar = { workspace = true, optional = true }
+delharc = { workspace = true, optional = true }
+unrar = { workspace = true, optional = true }
 
 rayon.workspace = true
 crossbeam-channel.workspace = true
 memmap2.workspace = true
 blake3.workspace = true
 sha2.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+uuid = { workspace = true, optional = true }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std"], optional = true }
 crc32fast.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
@@ -48,11 +98,22 @@ dirs.workspace = true
 tempfile.workspace = true
 rand.workspace = true
 sm3.workspace = true
-sm2.workspace = true
+sm2 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [dev-dependencies]
 criterion.workspace = true
-md-5 = "0.11"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder"] }
 
 [[bench]]

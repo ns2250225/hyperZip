@@ -12,6 +12,7 @@ use crate::scheduler::{
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::smart::{cluster_files_for_solid, InputFile};
 use crate::split::MultiVolumeReader;
+use crate::strategy::{effective_level, resolve_file_strategy};
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CodecChoice, CompressOptions,
     CompressionPreset, CorruptEntryReport, ExtractOptions, ExtractReport, FaultPolicy,
@@ -22,10 +23,10 @@ use sevenz_rust2::encoder_options::{
     PpmdOptions, ZstandardOptions,
 };
 use sevenz_rust2::{
-    ArchiveEntry as SzEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Password, SourceReader,
+    ArchiveEntry as SzEntry, ArchiveReader, ArchiveWriter, BlockDecoder, EncoderConfiguration,
+    EncoderMethod, EntryDecision, Password, SourceReader,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -124,7 +125,97 @@ pub fn list_7z(path: &Path, passwords: &[String]) -> HyperResult<(ArchiveInfo, V
 }
 
 /// Build `sevenz-rust2` encoder method pipeline (codec + optional AES-256 encryption).
-fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<EncoderConfiguration> {
+struct CancelReader<R> {
+    inner: R,
+    cancel: CancelToken,
+}
+
+impl<R: Read> Read for CancelReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.wait_if_paused().is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Concrete 7z encoding setup for one group of files. Used as the grouping key in
+/// solid mode so files with the same effective strategy share a solid block while
+/// different strategies (e.g. `*.png=store` vs `*.db=lzma2`) get separate folders
+/// with their own codec — the mixed compression 7z natively supports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SevenZPlan {
+    codec: CodecChoice,
+    preset: CompressionPreset,
+    level: Option<i32>,
+    dict_size_mb: Option<u32>,
+}
+
+impl SevenZPlan {
+    /// Canonical plan for files without a matching rule; preserves the archive-wide
+    /// codec/preset/level semantics exactly (`auto` canonicalises to `lzma2`).
+    fn for_options(opts: &CompressOptions) -> Self {
+        let codec = match opts.codec {
+            CodecChoice::Auto => CodecChoice::Lzma2,
+            other => other,
+        };
+        let level = default_plan_level(codec, opts.preset, opts.level);
+        Self {
+            codec,
+            preset: opts.preset,
+            level: Some(level),
+            dict_size_mb: opts.dict_size_mb,
+        }
+    }
+
+    /// Resolve the plan for one archive entry: last matching rule wins, otherwise
+    /// fall back to the archive-wide plan.
+    fn resolve(opts: &CompressOptions, archive_path: &str) -> Self {
+        match resolve_file_strategy(opts, archive_path) {
+            Some(strategy) => Self {
+                codec: match strategy.codec {
+                    CodecChoice::Auto => CodecChoice::Lzma2,
+                    other => other,
+                },
+                preset: strategy.preset,
+                level: Some(effective_level(&strategy).clamp(0, 22)),
+                dict_size_mb: strategy.dict_size_mb,
+            },
+            None => Self::for_options(opts),
+        }
+    }
+}
+
+/// Legacy level selection for archive-wide options (kept byte-compatible with the
+/// pre-rule behaviour: only LZMA2 derives its default level from the preset).
+fn default_plan_level(codec: CodecChoice, preset: CompressionPreset, level: Option<i32>) -> i32 {
+    match codec {
+        CodecChoice::Store => 0,
+        CodecChoice::Lzma2 | CodecChoice::Auto => match preset {
+            CompressionPreset::Fast => level.unwrap_or(1),
+            CompressionPreset::Balanced => level.unwrap_or(5),
+            CompressionPreset::Ultra => level.unwrap_or(9),
+            CompressionPreset::Custom => level.unwrap_or(6),
+        },
+        CodecChoice::Lzma | CodecChoice::Deflate | CodecChoice::BZip2 | CodecChoice::Ppmd => {
+            level.unwrap_or(6)
+        }
+        CodecChoice::Zstd => level.unwrap_or(9),
+    }
+}
+
+/// Build the 7z encoder pipeline for one concrete plan (codec + level + dictionary + AES).
+fn build_7z_methods_raw(
+    opts: &CompressOptions,
+    codec: CodecChoice,
+    preset: CompressionPreset,
+    level: Option<i32>,
+    dict_size_mb: Option<u32>,
+    cancel: &CancelToken,
+) -> Vec<EncoderConfiguration> {
     let threads = opts
         .threads
         .unwrap_or_else(|| {
@@ -134,39 +225,39 @@ fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<Encoder
         })
         .clamp(1, 64) as u32;
 
-    let chunk_bytes = (opts.block_size_mb.unwrap_or(match opts.preset {
+    let chunk_bytes = (opts.block_size_mb.unwrap_or(match preset {
         CompressionPreset::Ultra => 64,
         _ => 16,
     }) as u64)
         * 1024
         * 1024;
 
-    let codec_cfg = match opts.codec {
+    let codec_cfg = match codec {
         CodecChoice::Store => EncoderConfiguration::new(EncoderMethod::COPY),
         CodecChoice::Deflate => {
-            let lv = opts.level.unwrap_or(6).clamp(1, 9) as u32;
+            let lv = level.unwrap_or(6).clamp(1, 9) as u32;
             EncoderConfiguration::new(EncoderMethod::DEFLATE)
                 .with_options(EncoderOptions::Deflate(DeflateOptions::from_level(lv)))
         }
         CodecChoice::BZip2 => {
-            let lv = opts.level.unwrap_or(6).clamp(1, 9) as u32;
+            let lv = level.unwrap_or(6).clamp(1, 9) as u32;
             EncoderConfiguration::new(EncoderMethod::BZIP2)
                 .with_options(EncoderOptions::Bzip2(Bzip2Options::from_level(lv)))
         }
         CodecChoice::Zstd => {
-            let lv = opts.level.unwrap_or(9).clamp(1, 22) as u32;
+            let lv = level.unwrap_or(9).clamp(1, 22) as u32;
             EncoderConfiguration::new(EncoderMethod::ZSTD)
                 .with_options(EncoderOptions::Zstd(ZstandardOptions::from_level(lv)))
         }
         CodecChoice::Ppmd => {
-            let lv = opts.level.unwrap_or(6).clamp(1, 9) as u32;
+            let lv = level.unwrap_or(6).clamp(1, 9) as u32;
             EncoderConfiguration::new(EncoderMethod::PPMD)
                 .with_options(EncoderOptions::Ppmd(PpmdOptions::from_level(lv)))
         }
         CodecChoice::Lzma => {
-            let lv = opts.level.unwrap_or(6).clamp(0, 9) as u32;
+            let lv = level.unwrap_or(6).clamp(0, 9) as u32;
             let mut lz = LzmaOptions::from_level(lv);
-            if let Some(dict_mb) = opts.dict_size_mb {
+            if let Some(dict_mb) = dict_size_mb {
                 lz.set_dictionary_size(
                     dict_mb
                         .saturating_mul(1024 * 1024)
@@ -176,15 +267,15 @@ fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<Encoder
             EncoderConfiguration::new(EncoderMethod::LZMA).with_options(EncoderOptions::Lzma(lz))
         }
         CodecChoice::Lzma2 | CodecChoice::Auto => {
-            let lv = match opts.preset {
-                CompressionPreset::Fast => opts.level.unwrap_or(1).clamp(0, 9) as u32,
-                CompressionPreset::Balanced => opts.level.unwrap_or(5).clamp(0, 9) as u32,
-                CompressionPreset::Ultra => opts.level.unwrap_or(9).clamp(0, 9) as u32,
-                CompressionPreset::Custom => opts.level.unwrap_or(6).clamp(0, 9) as u32,
+            let lv = match preset {
+                CompressionPreset::Fast => level.unwrap_or(1).clamp(0, 9) as u32,
+                CompressionPreset::Balanced => level.unwrap_or(5).clamp(0, 9) as u32,
+                CompressionPreset::Ultra => level.unwrap_or(9).clamp(0, 9) as u32,
+                CompressionPreset::Custom => level.unwrap_or(6).clamp(0, 9) as u32,
             };
             let mut lz2 = Lzma2Options::from_level_mt(lv, threads, chunk_bytes);
             lz2.set_cancellation(cancel.flag());
-            if let Some(dict_mb) = opts.dict_size_mb {
+            if let Some(dict_mb) = dict_size_mb {
                 lz2.set_dictionary_size(
                     dict_mb
                         .saturating_mul(1024 * 1024)
@@ -213,6 +304,25 @@ fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<Encoder
     methods
 }
 
+fn build_7z_methods_for_plan(
+    opts: &CompressOptions,
+    plan: &SevenZPlan,
+    cancel: &CancelToken,
+) -> Vec<EncoderConfiguration> {
+    build_7z_methods_raw(
+        opts,
+        plan.codec,
+        plan.preset,
+        plan.level,
+        plan.dict_size_mb,
+        cancel,
+    )
+}
+
+fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<EncoderConfiguration> {
+    build_7z_methods_for_plan(opts, &SevenZPlan::for_options(opts), cancel)
+}
+
 /// Create a `.7z` archive with optional solid type clustering, multi-threaded LZMA2,
 /// AES-256 encryption, and encrypted filenames/headers.
 pub fn create_7z(
@@ -236,23 +346,6 @@ pub fn create_7z(
 
     let mut writer = ArchiveWriter::create(output_path)
         .map_err(|e| HyperError::Codec(format!("7z create failed: {e}")))?;
-
-    struct CancelReader<R> {
-        inner: R,
-        cancel: CancelToken,
-    }
-
-    impl<R: Read> Read for CancelReader<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.cancel.is_cancelled() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "cancelled",
-                ));
-            }
-            self.inner.read(buf)
-        }
-    }
 
     let methods = build_7z_methods(opts, cancel);
     writer.set_content_methods(methods);
@@ -291,7 +384,7 @@ pub fn create_7z(
                 if self.done {
                     return Ok(0);
                 }
-                if self.cancel.is_cancelled() {
+                if self.cancel.wait_if_paused().is_err() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "cancelled",
@@ -353,8 +446,8 @@ pub fn create_7z(
         let mut block_entries: Vec<SzEntry> = Vec::new();
         let mut block_readers: Vec<SourceReader<LazySolidReader>> = Vec::new();
         let mut block_bytes = 0u64;
-        let mut block_read = Arc::new(AtomicU64::new(0));
-        let mut block_last_emit = Arc::new(Mutex::new(None::<Instant>));
+        let mut block_read: Arc<AtomicU64>;
+        let mut block_last_emit: Arc<Mutex<Option<Instant>>>;
         let mut entries_done = 0usize;
 
         let flush_block = |writer: &mut ArchiveWriter<File>,
@@ -406,6 +499,11 @@ pub fn create_7z(
             Ok(())
         };
 
+        // Directories and empty files are written first (unchanged); non-empty files are
+        // bucketed by resolved encoding plan so each plan becomes its own solid folder with
+        // its own codec (mixed-codec 7z), while files sharing a plan stay in one solid block.
+        let mut groups: Vec<(SevenZPlan, Vec<&InputFile>)> = Vec::new();
+        let mut group_index: HashMap<SevenZPlan, usize> = HashMap::new();
         for item in &ordered {
             cancel.check()?;
             let arc_name = item.archive_path.replace('\\', "/");
@@ -429,6 +527,23 @@ pub fn create_7z(
                     .map_err(|e| HyperError::Codec(format!("7z add entry failed: {e}")))?;
                 entries_done += 1;
             } else {
+                let plan = SevenZPlan::resolve(opts, &item.archive_path);
+                let pos = *group_index.entry(plan.clone()).or_insert_with(|| {
+                    groups.push((plan, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[pos].1.push(item);
+            }
+        }
+
+        for (plan, items) in &groups {
+            cancel.check()?;
+            writer.set_content_methods(build_7z_methods_for_plan(opts, plan, cancel));
+            block_read = Arc::new(AtomicU64::new(0));
+            block_last_emit = Arc::new(Mutex::new(None::<Instant>));
+            for item in items {
+                cancel.check()?;
+                let arc_name = item.archive_path.replace('\\', "/");
                 if !block_entries.is_empty()
                     && block_bytes.saturating_add(item.size) > SOLID_BLOCK_MAX_BYTES
                 {
@@ -472,17 +587,19 @@ pub fn create_7z(
                 }));
                 block_bytes = block_bytes.saturating_add(item.size);
             }
+            flush_block(
+                &mut writer,
+                &mut block_entries,
+                &mut block_readers,
+                &mut block_bytes,
+                &mut processed_bytes,
+                &mut entries_done,
+            )?;
         }
-
-        flush_block(
-            &mut writer,
-            &mut block_entries,
-            &mut block_readers,
-            &mut block_bytes,
-            &mut processed_bytes,
-            &mut entries_done,
-        )?;
     } else {
+        // Non-solid mode: each file is its own 7z folder, so the encoder can be switched
+        // per entry according to the matched strategy rule.
+        let mut last_plan: Option<SevenZPlan> = None;
         for (idx, item) in ordered.iter().enumerate() {
             cancel.check()?;
             let arc_name = item.archive_path.replace('\\', "/");
@@ -499,6 +616,11 @@ pub fn create_7z(
                     .push_archive_entry::<&[u8]>(entry, None)
                     .map_err(|e| HyperError::Codec(format!("7z add dir failed: {e}")))?;
             } else {
+                let plan = SevenZPlan::resolve(opts, &item.archive_path);
+                if last_plan.as_ref() != Some(&plan) {
+                    writer.set_content_methods(build_7z_methods_for_plan(opts, &plan, cancel));
+                    last_plan = Some(plan);
+                }
                 let mut entry = if opts.privacy_mode {
                     SzEntry::new_file(&arc_name)
                 } else {
@@ -602,6 +724,7 @@ pub fn extract_7z(
     let total_bytes_expected: u64 = reader.archive().files.iter().map(|f| f.size()).sum();
     // Cumulative uncompressed size of files visited so far, used as a rough stream position proxy.
     let mut cum_uncompressed = 0u64;
+    let mut last_stream_emit: Option<Instant> = None;
 
     let selected_set: HashSet<String> = opts
         .selected_entries
@@ -706,11 +829,11 @@ pub fn extract_7z(
             Vec::new()
         };
 
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = [0u8; 256 * 1024];
         let mut entry_written = 0u64;
         loop {
-            if cancel.is_cancelled() {
-                fatal_err = Some(HyperError::Cancelled);
+            if let Err(e) = cancel.check() {
+                fatal_err = Some(e);
                 return Ok(false);
             }
             match data_reader.read(&mut buf) {
@@ -729,6 +852,17 @@ pub fn extract_7z(
                     } else {
                         data_buf.extend_from_slice(&buf[..n]);
                     }
+                    crate::progress::emit_streaming_progress(
+                        progress,
+                        &mut last_stream_emit,
+                        "extract-7z",
+                        &name,
+                        processed_entries,
+                        total_entries,
+                        processed_bytes.saturating_add(entry_written),
+                        total_bytes_expected,
+                        start,
+                    );
                 }
                 Err(e) => {
                     if opts.fault_policy == FaultPolicy::Strict {
@@ -840,31 +974,80 @@ pub fn extract_7z(
 }
 
 /// Read a single entry from `.7z` into memory for GUI preview / virtual drag-and-drop.
+///
+/// Targets only the compression block containing the requested entry via
+/// [`BlockDecoder`] instead of sequentially decompressing every preceding block
+/// in the archive, and stops immediately once the entry is read.
 pub fn read_7z_entry_bytes(
     archive_path: &Path,
     entry_path: &str,
     passwords: &[String],
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
-    let (mut reader, _) = open_7z_reader(archive_path, passwords)?;
+    let (reader, used_pwd) = open_7z_reader(archive_path, passwords)?;
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
-    let mut found: Option<Vec<u8>> = None;
 
-    reader
-        .for_each_entries(|entry, data| {
-            let norm = entry
-                .name()
-                .replace('\\', "/")
-                .trim_matches('/')
-                .to_string();
-            if norm == target {
-                let mut buf = Vec::new();
+    let (file_index, target_raw, has_stream, entry_size) = {
+        let arc = reader.archive();
+        let Some((idx, entry)) = arc
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name().replace('\\', "/").trim_matches('/') == target)
+        else {
+            return Err(HyperError::InvalidArgument(format!(
+                "Entry '{entry_path}' not found in 7z archive"
+            )));
+        };
+        (
+            idx,
+            entry.name().to_string(),
+            entry.has_stream,
+            entry.size(),
+        )
+    };
+
+    if !has_stream || entry_size == 0 || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+
+    let Some(block_index) = reader
+        .archive()
+        .stream_map
+        .file_block_index
+        .get(file_index)
+        .copied()
+        .flatten()
+    else {
+        return Ok(Vec::new());
+    };
+
+    let archive = reader.archive().clone();
+    let mut source = reader.into_inner();
+    let password = used_pwd
+        .as_deref()
+        .map(Password::from)
+        .unwrap_or_else(Password::empty);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .clamp(1, 64);
+
+    let mut found: Option<Vec<u8>> = None;
+    let decoder = BlockDecoder::new(threads, block_index, &archive, &password, &mut source);
+    decoder
+        .for_each_entries(&mut |entry, data| {
+            if entry.name() == target_raw {
+                let cap = entry_size.min(max_bytes as u64) as usize;
+                let mut buf = Vec::with_capacity(cap.min(1024 * 1024));
                 let mut limited = data.take(max_bytes as u64);
-                let _ = limited.read_to_end(&mut buf);
+                limited.read_to_end(&mut buf)?;
                 found = Some(buf);
                 return Ok(false);
             }
-            let _ = std::io::copy(data, &mut std::io::sink());
+            if entry.size() > 0 {
+                let _ = std::io::copy(data, &mut std::io::sink());
+            }
             Ok(true)
         })
         .map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
@@ -907,9 +1090,10 @@ pub fn test_7z(
     let mut corrupted = Vec::new();
     let mut security_alerts = Vec::new();
 
-    let res = reader.for_each_entries(|entry, data| {
+    let mut skipped_by_limit = false;
+    let res = reader.for_each_entries_with_decision(|entry, data| {
         if cancel.is_cancelled() {
-            return Ok(false);
+            return Ok(EntryDecision::Stop);
         }
         let name = entry.name().replace('\\', "/");
         if let Err(e) = sanitize_archive_path(&name, dummy_root, &opts.security) {
@@ -918,42 +1102,64 @@ pub fn test_7z(
         if let Err(e) = guard.check_entry_header(&name, 0, entry.size()) {
             security_alerts.push(e.to_string());
         }
-        let over_budget = max_total_bytes.is_some_and(|limit| verified_bytes >= limit);
-        if !over_budget && !max_entry_bytes.is_some_and(|limit| entry.size() > limit) {
-            checked += 1;
-            let mut guarded = GuardedSink {
-                guard: &guard,
-                entry_path: &name,
-                written: 0,
-                cancel,
-            };
-            match std::io::copy(data, &mut guarded) {
-                Ok(n) => {
-                    verified_bytes = verified_bytes.saturating_add(n);
-                }
-                Err(e) => {
-                    if e.get_ref()
-                        .is_some_and(|r| r.to_string().contains("cancelled"))
-                    {
-                        return Ok(false);
-                    }
-                    let msg = e.to_string();
-                    if msg.contains("limit") || msg.contains("ratio") {
-                        security_alerts.push(msg);
-                    } else {
-                        corrupted.push(CorruptEntryReport {
-                            entry_path: name,
-                            reason: msg,
-                            offset: None,
-                        });
-                    }
-                }
-            }
-        } else {
+        if max_total_bytes.is_some_and(|limit| verified_bytes >= limit) {
+            skipped_by_limit = true;
             skipped += 1;
+            crate::health::emit_health_progress(
+                progress,
+                "health",
+                checked + skipped,
+                total_entries,
+            );
+            return Ok(EntryDecision::Stop);
+        }
+        if max_entry_bytes.is_some_and(|limit| entry.size() > limit) {
+            skipped_by_limit = true;
+            skipped += 1;
+            crate::health::emit_health_progress(
+                progress,
+                "health",
+                checked + skipped,
+                total_entries,
+            );
+            // Must return SkipBlock (not Continue): `sevenz-rust2` drains and
+            // verifies unread data whenever a callback returns Continue, which
+            // would still decompress the entire oversized entry.
+            return Ok(EntryDecision::SkipBlock);
+        }
+        checked += 1;
+        let mut guarded = GuardedSink {
+            guard: &guard,
+            entry_path: &name,
+            written: 0,
+            cancel,
+        };
+        let mut decision = EntryDecision::Continue;
+        match std::io::copy(data, &mut guarded) {
+            Ok(n) => {
+                verified_bytes = verified_bytes.saturating_add(n);
+            }
+            Err(e) => {
+                if e.get_ref()
+                    .is_some_and(|r| r.to_string().contains("cancelled"))
+                {
+                    return Ok(EntryDecision::Stop);
+                }
+                let msg = e.to_string();
+                if msg.contains("limit") || msg.contains("ratio") {
+                    security_alerts.push(msg);
+                } else {
+                    corrupted.push(CorruptEntryReport {
+                        entry_path: name,
+                        reason: msg,
+                        offset: None,
+                    });
+                }
+                decision = EntryDecision::SkipBlock;
+            }
         }
         crate::health::emit_health_progress(progress, "health", checked + skipped, total_entries);
-        Ok(true)
+        Ok(decision)
     });
 
     cancel.check()?;
@@ -963,6 +1169,11 @@ pub fn test_7z(
             reason: e.to_string(),
             offset: None,
         });
+    } else if skipped_by_limit {
+        // SkipBlock / Stop abandon remaining entries in the current block or
+        // archive without invoking the callback for them; account for all
+        // unverified entries in `skipped_entries`.
+        skipped = total_entries.saturating_sub(checked);
     }
 
     Ok(TestReport {
@@ -977,7 +1188,380 @@ pub fn test_7z(
     })
 }
 
-/// Modify an existing `.7z` archive (add/delete entries) by rebuilding cleanly via temp workspace.
+fn norm_7z_path(path: &str) -> String {
+    path.replace('\\', "/").trim_matches('/').to_string()
+}
+
+fn apply_7z_rename_rules(raw: &str, rules: &[(String, String)]) -> String {
+    let norm = norm_7z_path(raw);
+    for (old, new) in rules {
+        if norm == *old {
+            return new.clone();
+        }
+        if let Some(rest) = norm.strip_prefix(old).and_then(|r| r.strip_prefix('/')) {
+            return format!("{new}/{rest}");
+        }
+    }
+    raw.replace('\\', "/")
+}
+
+/// Fast path for `modify_7z`: copies every unaffected block verbatim with
+/// `push_raw_block` (zero decode, zero re-encode, zero temp disk) and only
+/// decodes/re-encodes blocks that actually contain deleted or replaced entries.
+/// Returns `Ok(false)` when the archive cannot safely take this path (e.g.
+/// split volumes or missing sub-stream CRCs), so the caller falls back to the
+/// full rebuild path.
+#[allow(clippy::too_many_arguments)]
+fn try_modify_7z_raw_blocks(
+    archive_path: &Path,
+    add_files: &[InputFile],
+    delete_set: &HashSet<String>,
+    replace_set: &HashSet<String>,
+    opts: &CompressOptions,
+    passwords: &[String],
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<bool> {
+    let mv_meta = MultiVolumeReader::open(archive_path)?;
+    if mv_meta.volume_count() > 1 {
+        return Ok(false);
+    }
+    drop(mv_meta);
+
+    let (reader, matched_pwd) = open_7z_reader(archive_path, passwords)?;
+    let archive = reader.archive().clone();
+    let src_encrypted = (0..archive.files.len()).any(|i| archive.is_file_encrypted(i));
+    if src_encrypted {
+        // Keep encryption handling simple & safe: only take raw-copy path when
+        // the caller didn't ask to change password/encryption semantics.
+        if opts.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Ok(false);
+        }
+    }
+    drop(reader);
+
+    let num_blocks = archive.blocks.len();
+    let mut dirty_blocks = vec![false; num_blocks];
+    for (idx, entry) in archive.files.iter().enumerate() {
+        if !entry.has_stream {
+            continue;
+        }
+        let norm = norm_7z_path(entry.name());
+        if delete_set.contains(&norm) || replace_set.contains(&norm) {
+            if let Some(Some(bi)) = archive.stream_map.file_block_index.get(idx) {
+                if *bi < num_blocks {
+                    dirty_blocks[*bi] = true;
+                }
+            }
+        }
+    }
+
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_out = tempfile::NamedTempFile::new_in(parent)?;
+    let tmp_out_path = tmp_out.path().to_path_buf();
+    let out_file = File::create(&tmp_out_path)?;
+    let mut writer = ArchiveWriter::new(out_file)
+        .map_err(|e| HyperError::Codec(format!("7z writer init failed: {e}")))?;
+
+    let mut methods = build_7z_methods(opts, cancel);
+    if opts.password.is_none() && matched_pwd.is_none() {
+        writer.set_content_methods(methods);
+    } else {
+        if let Some(ref pwd) = matched_pwd {
+            methods.push(AesEncoderOptions::new(Password::from(pwd.as_str())).into());
+        }
+        writer.set_content_methods(methods);
+    }
+
+    let mut source = File::open(archive_path)?;
+    let sz_pwd = matched_pwd
+        .as_deref()
+        .map(Password::from)
+        .unwrap_or_else(Password::empty);
+    let threads = opts
+        .threads
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .clamp(1, 64) as u32;
+
+    let total_bytes: u64 = archive
+        .files
+        .iter()
+        .map(|f| f.size())
+        .sum::<u64>()
+        .saturating_add(add_files.iter().map(|f| f.size).sum::<u64>());
+    let total_entries = archive.files.len() + add_files.len();
+    let mut processed_bytes = 0u64;
+    let mut processed_entries = 0usize;
+    let start = Instant::now();
+    let mut last_emit: Option<Instant> = None;
+
+    for (bi, &dirty) in dirty_blocks.iter().enumerate() {
+        cancel.check()?;
+        if !dirty {
+            let mut block_bytes = 0u64;
+            let mut block_entries = 0usize;
+            for (e, b) in archive
+                .files
+                .iter()
+                .zip(&archive.stream_map.file_block_index)
+            {
+                if e.has_stream && *b == Some(bi) {
+                    block_bytes = block_bytes.saturating_add(e.size());
+                    block_entries += 1;
+                }
+            }
+            if writer
+                .push_raw_block(&archive, bi, &mut source, |e| e.name.clone())
+                .is_err()
+            {
+                // Missing sub-stream CRC or unmapped block: discard temp file
+                // and let caller fall back to the full rebuild path.
+                return Ok(false);
+            }
+            processed_bytes = processed_bytes.saturating_add(block_bytes);
+            processed_entries = processed_entries.saturating_add(block_entries);
+            crate::progress::emit_streaming_progress(
+                progress,
+                &mut last_emit,
+                "modify-raw",
+                &format!("block {}/{}", bi + 1, num_blocks),
+                processed_entries,
+                total_entries,
+                processed_bytes,
+                total_bytes,
+                start,
+            );
+        } else {
+            let mut fatal: Option<HyperError> = None;
+            let decoder = BlockDecoder::new(threads, bi, &archive, &sz_pwd, &mut source);
+            let res = decoder.for_each_entries(&mut |entry, data_reader| {
+                if let Err(e) = cancel.check() {
+                    fatal = Some(e);
+                    return Ok(false);
+                }
+                let norm = norm_7z_path(entry.name());
+                if delete_set.contains(&norm) || replace_set.contains(&norm) {
+                    processed_entries += 1;
+                    processed_bytes = processed_bytes.saturating_add(entry.size());
+                    return Ok(true);
+                }
+                let reader = crate::progress::ProgressReader::new(
+                    CancelReader {
+                        inner: data_reader,
+                        cancel: cancel.clone(),
+                    },
+                    progress,
+                    "modify-repack",
+                    entry.name(),
+                    processed_entries + 1,
+                    total_entries,
+                    processed_bytes,
+                    total_bytes,
+                    start,
+                );
+                if let Err(e) = writer.push_archive_entry(entry.clone(), Some(reader)) {
+                    fatal = Some(if cancel.is_cancelled() {
+                        HyperError::Cancelled
+                    } else {
+                        HyperError::Codec(format!("7z repack entry failed: {e}"))
+                    });
+                    return Ok(false);
+                }
+                processed_entries += 1;
+                processed_bytes = processed_bytes.saturating_add(entry.size());
+                Ok(true)
+            });
+            if let Some(err) = fatal {
+                return Err(err);
+            }
+            if let Err(e) = res {
+                return Err(HyperError::CorruptedArchive(format!(
+                    "7z block {bi} decode failed: {e}"
+                )));
+            }
+        }
+    }
+
+    // Preserve empty files and directories that were not deleted/replaced.
+    for entry in archive.files.iter().filter(|e| !e.has_stream) {
+        cancel.check()?;
+        let norm = norm_7z_path(entry.name());
+        if delete_set.contains(&norm) || replace_set.contains(&norm) {
+            continue;
+        }
+        writer
+            .push_archive_entry::<&[u8]>(entry.clone(), None)
+            .map_err(|e| HyperError::Codec(format!("7z add empty/dir entry failed: {e}")))?;
+        processed_entries += 1;
+    }
+
+    // Append newly added or replacement entries.
+    for item in add_files {
+        cancel.check()?;
+        let arc_name = item.archive_path.replace('\\', "/");
+        if item.is_dir {
+            let entry = SzEntry::new_directory(&arc_name);
+            writer
+                .push_archive_entry::<&[u8]>(entry, None)
+                .map_err(|e| HyperError::Codec(format!("7z add dir failed: {e}")))?;
+        } else {
+            let plan = SevenZPlan::resolve(opts, &item.archive_path);
+            let mut methods = build_7z_methods_for_plan(opts, &plan, cancel);
+            if opts.password.is_none() {
+                if let Some(ref pwd) = matched_pwd {
+                    methods.push(AesEncoderOptions::new(Password::from(pwd.as_str())).into());
+                }
+            }
+            writer.set_content_methods(methods);
+            let entry = SzEntry::from_path(&item.disk_path, arc_name.clone());
+            let file = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
+            let reader = crate::progress::ProgressReader::new(
+                CancelReader {
+                    inner: file,
+                    cancel: cancel.clone(),
+                },
+                progress,
+                "modify-add",
+                &arc_name,
+                processed_entries + 1,
+                total_entries,
+                processed_bytes,
+                total_bytes,
+                start,
+            );
+            writer
+                .push_archive_entry(entry, Some(reader))
+                .map_err(|e| {
+                    if cancel.is_cancelled() {
+                        HyperError::Cancelled
+                    } else {
+                        HyperError::Codec(format!("7z add file failed: {e}"))
+                    }
+                })?;
+            processed_bytes = processed_bytes.saturating_add(item.size);
+        }
+        processed_entries += 1;
+    }
+
+    let out = writer
+        .finish()
+        .map_err(|e| HyperError::Codec(format!("7z finish failed: {e}")))?;
+    drop(out);
+    drop(source);
+
+    tmp_out
+        .persist(archive_path)
+        .map_err(|e| HyperError::Io(e.error))?;
+    Ok(true)
+}
+
+/// Fast path for `rename_7z_entries`: rewrites headers and copies every block
+/// verbatim via `push_raw_block` with zero decompression and zero recompression.
+fn try_rename_7z_raw_blocks(
+    archive_path: &Path,
+    rules: &[(String, String)],
+    passwords: &[String],
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<bool> {
+    let mv_meta = MultiVolumeReader::open(archive_path)?;
+    if mv_meta.volume_count() > 1 {
+        return Ok(false);
+    }
+    drop(mv_meta);
+
+    let (reader, _) = open_7z_reader(archive_path, passwords)?;
+    let archive = reader.archive().clone();
+    drop(reader);
+
+    let num_blocks = archive.blocks.len();
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_out = tempfile::NamedTempFile::new_in(parent)?;
+    let tmp_out_path = tmp_out.path().to_path_buf();
+    let out_file = File::create(&tmp_out_path)?;
+    let mut writer = ArchiveWriter::new(out_file)
+        .map_err(|e| HyperError::Codec(format!("7z writer init failed: {e}")))?;
+    let mut source = File::open(archive_path)?;
+
+    let total_bytes: u64 = archive.files.iter().map(|f| f.size()).sum();
+    let total_entries = archive.files.len();
+    let mut processed_bytes = 0u64;
+    let mut processed_entries = 0usize;
+    let start = Instant::now();
+    let mut last_emit: Option<Instant> = None;
+
+    for bi in 0..num_blocks {
+        cancel.check()?;
+        let mut block_bytes = 0u64;
+        let mut block_entries = 0usize;
+        for (e, b) in archive
+            .files
+            .iter()
+            .zip(&archive.stream_map.file_block_index)
+        {
+            if e.has_stream && *b == Some(bi) {
+                block_bytes = block_bytes.saturating_add(e.size());
+                block_entries += 1;
+            }
+        }
+        if writer
+            .push_raw_block(&archive, bi, &mut source, |e| {
+                apply_7z_rename_rules(e.name(), rules)
+            })
+            .is_err()
+        {
+            return Ok(false);
+        }
+        processed_bytes = processed_bytes.saturating_add(block_bytes);
+        processed_entries = processed_entries.saturating_add(block_entries);
+        crate::progress::emit_streaming_progress(
+            progress,
+            &mut last_emit,
+            "rename-raw",
+            &format!("block {}/{}", bi + 1, num_blocks),
+            processed_entries,
+            total_entries,
+            processed_bytes,
+            total_bytes,
+            start,
+        );
+    }
+
+    for entry in archive.files.iter().filter(|e| !e.has_stream) {
+        cancel.check()?;
+        let mut renamed = entry.clone();
+        renamed.name = apply_7z_rename_rules(entry.name(), rules);
+        writer
+            .push_archive_entry::<&[u8]>(renamed, None)
+            .map_err(|e| HyperError::Codec(format!("7z add renamed empty/dir failed: {e}")))?;
+    }
+
+    let out = writer
+        .finish()
+        .map_err(|e| HyperError::Codec(format!("7z finish failed: {e}")))?;
+    drop(out);
+    drop(source);
+    tmp_out
+        .persist(archive_path)
+        .map_err(|e| HyperError::Io(e.error))?;
+    Ok(true)
+}
+
+/// Modify an existing `.7z` archive (add/delete entries).
+///
+/// Uses a zero-recompress raw-block copy fast path for unaffected blocks and
+/// streams only affected blocks; falls back to full temp-dir rebuild when the
+/// archive is split or lacks per-sub-stream CRCs.
 pub fn modify_7z(
     archive_path: &Path,
     add_files: &[InputFile],
@@ -987,6 +1571,25 @@ pub fn modify_7z(
     cancel: &CancelToken,
     progress: Option<&ProgressCallback>,
 ) -> HyperResult<()> {
+    let delete_set: HashSet<String> = delete_paths.iter().map(|s| norm_7z_path(s)).collect();
+    let replace_set: HashSet<String> = add_files
+        .iter()
+        .map(|f| norm_7z_path(&f.archive_path))
+        .collect();
+
+    if try_modify_7z_raw_blocks(
+        archive_path,
+        add_files,
+        &delete_set,
+        &replace_set,
+        opts,
+        passwords,
+        cancel,
+        progress,
+    )? {
+        return Ok(());
+    }
+
     let tmp_dir = tempfile::tempdir()?;
     let extract_opts = ExtractOptions::default();
     let extract_prog = crate::progress::scale_progress(progress, "modify", 0.0, 50.0);
@@ -998,20 +1601,6 @@ pub fn modify_7z(
         cancel,
         extract_prog.as_ref(),
     )?;
-
-    let delete_set: HashSet<String> = delete_paths
-        .iter()
-        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
-        .collect();
-    let replace_set: HashSet<String> = add_files
-        .iter()
-        .map(|f| {
-            f.archive_path
-                .replace('\\', "/")
-                .trim_matches('/')
-                .to_string()
-        })
-        .collect();
 
     let mut rebuilt_files: Vec<InputFile> = Vec::new();
     for entry in walkdir::WalkDir::new(tmp_dir.path()).into_iter().flatten() {
@@ -1100,6 +1689,11 @@ pub fn rename_7z_entries(
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && o != n)
         .collect();
     if rules.is_empty() {
+        return Ok(());
+    }
+
+    // Fast path: raw-copy every block while rewriting names in place.
+    if try_rename_7z_raw_blocks(archive_path, &rules, passwords, cancel, progress)? {
         return Ok(());
     }
 

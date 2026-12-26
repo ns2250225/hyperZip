@@ -44,6 +44,30 @@ pub fn build_hybrid_thread_pool(
         .map_err(|e| HyperError::Codec(format!("Failed to build Rayon thread pool: {e}")))
 }
 
+/// Build a Rayon `ThreadPool` registered with a [`CancelToken`] so live core-mode
+/// changes immediately update all active worker threads.
+pub fn build_hybrid_thread_pool_with_control(
+    requested_threads: Option<usize>,
+    core_mode: CoreMode,
+    cancel: &CancelToken,
+) -> HyperResult<ThreadPool> {
+    let topo: Arc<CpuTopology> = Arc::new(detect_cpu_topology());
+    cancel.init_core_mode(core_mode);
+    let active_mode = cancel.core_mode();
+    let num_threads = effective_thread_count(requested_threads, active_mode, &topo);
+
+    let topo_clone = Arc::clone(&topo);
+    let cancel_clone = cancel.clone();
+    ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(move |idx| format!("hzip-{}-{idx}", active_mode.as_str()))
+        .start_handler(move |_idx| {
+            cancel_clone.register_current_thread(&topo_clone);
+        })
+        .build()
+        .map_err(|e| HyperError::Codec(format!("Failed to build Rayon thread pool: {e}")))
+}
+
 /// Maximum entry size buffered for parallel small-file extraction writes.
 pub const PARALLEL_WRITE_MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Flush the buffered-write batch after this many entries.

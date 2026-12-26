@@ -21,7 +21,16 @@ use std::time::Instant;
 
 // ================================ RAR (RAR4/RAR5) ================================
 
-fn map_rar_error(e: unrar::error::UnrarError, had_password: bool) -> HyperError {
+fn map_rar_error(path: &Path, e: unrar::error::UnrarError, had_password: bool) -> HyperError {
+    let raw = e.to_string();
+    if raw.to_ascii_lowercase().contains("next volume") {
+        let next = crate::split::next_split_volume_candidate(path);
+        let detail = match next {
+            Some(p) => format!("'{}' (part of {})", p.display(), path.display()),
+            None => format!("'{}' (next volume of {})", path.display(), path.display()),
+        };
+        return HyperError::MissingVolume(detail);
+    }
     match e.code {
         unrar::error::Code::MissingPassword => HyperError::PasswordRequired,
         unrar::error::Code::BadPassword => {
@@ -52,7 +61,7 @@ fn open_rar_list(
             Err(e) => last_err = e,
         }
     }
-    Err(map_rar_error(last_err, tried_password))
+    Err(map_rar_error(path, last_err, tried_password))
 }
 
 fn open_rar_process(
@@ -72,14 +81,21 @@ fn open_rar_process(
             Err(e) => last_err = e,
         }
     }
-    Err(map_rar_error(last_err, tried_password))
+    Err(map_rar_error(path, last_err, tried_password))
 }
 
 pub fn list_rar(
     path: &Path,
     passwords: &[String],
 ) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
-    let volumes = crate::split::discover_volumes(path);
+    let volumes = crate::split::discover_volumes_checked(path).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("missing split volume") {
+            HyperError::MissingVolume(msg)
+        } else {
+            HyperError::Io(e)
+        }
+    })?;
     let volume_count = volumes.len();
     let is_split = volume_count > 1;
     let archive_size: u64 = volumes
@@ -95,7 +111,7 @@ pub fn list_rar(
 
     while let Some(header) = open
         .read_header()
-        .map_err(|e| map_rar_error(e, !passwords.is_empty()))?
+        .map_err(|e| map_rar_error(path, e, !passwords.is_empty()))?
     {
         let e = header.entry();
         let path_str = e.filename.to_string_lossy().replace('\\', "/");
@@ -129,7 +145,7 @@ pub fn list_rar(
         idx += 1;
         open = header
             .skip()
-            .map_err(|e| map_rar_error(e, !passwords.is_empty()))?;
+            .map_err(|e| map_rar_error(path, e, !passwords.is_empty()))?;
     }
 
     let info = ArchiveInfo {
@@ -166,6 +182,14 @@ pub fn extract_rar(
     let guard = ZipBombGuard::new(opts.security.clone());
     let policy = OverwritePolicy::from_options(opts);
     let had_pwd = !passwords.is_empty();
+    crate::split::discover_volumes_checked(path).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("missing split volume") {
+            HyperError::MissingVolume(msg)
+        } else {
+            HyperError::Io(e)
+        }
+    })?;
 
     let mut open = open_rar_process(path, passwords)?;
     let mut extracted_files = 0usize;
@@ -174,7 +198,10 @@ pub fn extract_rar(
     let mut total_bytes = 0u64;
     let mut skipped_corrupt = Vec::new();
 
-    while let Some(header) = open.read_header().map_err(|e| map_rar_error(e, had_pwd))? {
+    while let Some(header) = open
+        .read_header()
+        .map_err(|e| map_rar_error(path, e, had_pwd))?
+    {
         cancel.check()?;
         let name = header.entry().filename.to_string_lossy().replace('\\', "/");
         let trimmed = name.trim_matches('/');
@@ -182,7 +209,7 @@ pub fn extract_rar(
         let size = header.entry().unpacked_size;
 
         if trimmed.is_empty() || (!selected_set.is_empty() && !selected_set.contains(trimmed)) {
-            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(path, e, had_pwd))?;
             continue;
         }
 
@@ -192,13 +219,13 @@ pub fn extract_rar(
         if is_dir {
             std::fs::create_dir_all(&out_path)?;
             extracted_dirs += 1;
-            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(path, e, had_pwd))?;
             continue;
         }
 
         let Some(out_path) = policy.resolve(&out_path) else {
             skipped_existing += 1;
-            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(path, e, had_pwd))?;
             continue;
         };
         if let Some(parent) = out_path.parent() {
@@ -217,7 +244,7 @@ pub fn extract_rar(
                 open = next;
             }
             Err(e) => {
-                let mapped = map_rar_error(e, had_pwd);
+                let mapped = map_rar_error(path, e, had_pwd);
                 if matches!(
                     mapped,
                     HyperError::PasswordRequired | HyperError::WrongPassword
