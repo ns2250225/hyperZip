@@ -11,11 +11,12 @@ hyperZip/
 ├── .cargo/config.toml              # 国内 crates 镜像源 (rsproxy.cn) + Windows 静态 CRT 配置
 ├── assets/                         # 矢量源图标 (hyperzip.svg)、高清图 (hyperzip.png) 与多分辨率 .ico
 ├── crates/
-│   ├── hyperzip-win/               # Windows 原生层：SIMD/大小核调度、DPAPI、NTFS 预分配、任务栏进度、虚拟拖拽、DWM 强调色、Shell 注册
-│   ├── hyperzip-core/              # 核心引擎：30 种格式编解码、流水线调度、安全盾、编码嗅探、PAR2 恢复集、分卷、哈希、共享配置
+│   ├── hyperzip-win/               # Windows 原生层：SIMD/大小核调度、DPAPI、NTFS 预分配、任务栏进度、虚拟拖拽/拖放目标、DWM 强调色、WinFsp 只读挂载、Shell 注册
+│   ├── hyperzip-core/              # 核心引擎：30 种格式编解码、流水线调度、安全盾、编码嗅探、PAR2 恢复集、分卷、哈希/签名、SFX 生成、自动更新校验、只读挂载、共享配置
 │   ├── hyperzip-shell/             # Windows 11 IExplorerCommand 原生右键菜单 COM DLL
 │   ├── hyperzip-cli/               # `hzip.exe` 命令行工具（人类可读输出 + NDJSON 结构化进度/JSON 结果）
-│   └── hyperzip-gui/               # 桌面端 `hyperzip.exe`（egui / eframe 原生 GPU 界面，零 WebView）
+│   ├── hyperzip-gui/               # 桌面端 `hyperzip.exe`（egui / eframe 原生 GPU 界面，零 WebView）
+│   └── hyperzip-sfx-stub/          # 自解压启动器 `hyperzip-sfx-stub.exe`（极简 Win32 GUI，委托 hyperzip-core 解压）
 ├── .github/                        # `workflows/ci.yml`、`release.yml`、`fuzz.yml` + 贡献模板（Issue / PR）
 ├── docs/                           # 文档：`zh-cn/` 与 `en-us/`，各分 `user-guide/`（用户指南）与 `developer-guide/`（开发者指南）
 ├── fuzz/                           # `cargo-fuzz` 畸形输入模糊测试目标
@@ -28,16 +29,20 @@ flowchart TD
     GUI["hyperzip-gui (HyperZip.exe)<br/>egui / eframe 原生 GPU 界面"]
     CLI["hyperzip-cli (hzip.exe)<br/>clap 命令行 + NDJSON"]
     SHELL["hyperzip-shell (hyperzip_shell.dll)<br/>Win11 IExplorerCommand COM"]
-    CORE["hyperzip-core<br/>30 格式引擎 · 安全盾 · 共享配置/DPAPI"]
-    WIN["hyperzip-win<br/>SIMD / P-E 核 · DPAPI · DWM 强调色 · 注册表"]
+    STUB["hyperzip-sfx-stub (hyperzip-sfx-stub.exe)<br/>极简 Win32 SFX 启动器"]
+    CORE["hyperzip-core<br/>30 格式引擎 · 安全盾 · SFX/更新签名 · 只读挂载 · 共享配置/DPAPI"]
+    WIN["hyperzip-win<br/>SIMD / P-E 核 · DPAPI · DWM 强调色 · WinFsp 挂载 · 拖放/注册表"]
 
     GUI --> CORE
     GUI --> WIN
     CLI --> CORE
     CLI --> WIN
     SHELL --> WIN
+    STUB --> CORE
     CORE --> WIN
 ```
+
+> `hyperzip-sfx-stub.exe` 需随 `hzip.exe` 放在同一目录（或通过 `HYPERZIP_SFX_STUB` 指定），由 `hzip sfx` / GUI 在生成自解压包时嵌入。
 
 ---
 
@@ -50,8 +55,11 @@ flowchart TD
 - `gf16_gpu.rs`：D3D12 计算着色器加速 GF(2^16) 切片累加（PAR2 的 `R = M * D` 矩阵乘），以 4 位拆分系数表放入共享内存、每线程累加 16 行输出，并用双 GPU 槽位 ping-pong 重叠上传/计算/回读；不可用或出错时由调用方回退 CPU 路径。
 - `taskbar.rs`：`ITaskbarList3` 任务栏进度条同步。
 - `drag_drop.rs`：`IDataObject` + `CFSTR_FILEDESCRIPTORW` + `IStream` 虚拟文件流拖出。
+- `drop_target.rs`：自定义 OLE `IDropTarget`（`CF_HDROP` 与虚拟 `FileGroupDescriptorW`/`FileContents`），支持把归档条目/文件直接拖到另一个归档标签或窗口。
 - `clipboard.rs`：基于 `CF_HDROP` 的 Windows 系统剪贴板文件写入（`set_clipboard_files`）与读取（`read_clipboard_files`）。
-- `shell_reg.rs`：免管理员 `HKCU` 右键菜单与文件关联注册/卸载。
+- `shell_reg.rs`：免管理员 `HKCU` 右键菜单与文件关联注册/卸载；定义 12 个内置动词（`BUILTIN_DEFS`）并注册 `HyperZip.Archive\shellex\DropHandler`（拖放到压缩包上调用 `HyperZip.exe --append-to`）。
+- `shell_open.rs`：通过 `ShellExecuteW` 用系统默认程序打开本地文件（用于包内 Office/ODF/CSV/TSV 的外部编辑往返）。
+- `winfsp_mount.rs` + `winfsp_mount/imp.rs`：动态加载系统中已安装的 WinFsp 2.x（`winfsp-x64.dll`），实现只读文件系统回调（Getattr / Readdir / Open / Read / Release、按字节区间零拷贝读取、Z→A 自动选择空闲盘符、stop-event 卸载信号）。
 - `shell_batch.rs`：资源管理器多选静态右键动词的跨进程批处理合并器。
 - `theme.rs`：Windows 深浅色主题、DWM 系统强调色（`system_accent_color()` / `SystemThemeInfo::detect()`）与 DPI 查询。
 - `motw.rs`：Mark of the Web（`:Zone.Identifier` NTFS ADS）读取、写入与解压继承。
@@ -77,41 +85,59 @@ flowchart TD
     - 解压同样采用 ≤ 1 MiB 小文件缓冲批量并发写盘。
   - `readonly_archives.rs`：`.rar` (含 RAR5 加密/固实/`.partN.rar` 多卷)、`.cab`、`.lzh`/`.lha`、`.ar`、`.deb`、`.cpio`、`.rpm`
   - `readonly_images.rs` + `wim.rs`：`.iso` (UDF + ISO 9660 + Joliet)、`.wim`/`.esd`/`.swm`（含 Raw/XPRESS/LZX/LZMS）、`.dmg`、`.vhd`、`.vhdx`
+  - `dmg_udif.rs`：UDIF（`.dmg`）解析（`koly` 尾部、XML plist `blkx` 块表，raw/zlib/bzip2/LZFSE 块）；`lzfse.rs`：纯 Rust LZFSE / LZVN 解码器
+  - `virtual_disk.rs`：`.vhd`（固定/动态）与 `.vhdx` 虚拟盘读取、MBR/GPT 分区表解析
+  - `diskfs/`（`fat.rs` / `exfat.rs` / `ntfs.rs` / `mod.rs`）：FAT12/16/32、exFAT、NTFS 只读文件系统解析，配合 `virtual_disk.rs` / `dmg_udif.rs` 直接浏览 DMG/VHD/VHDX 分区内文件（方法名 `container-FS`；失败时回退原始扇区/分区视图）
   - `udf.rs`：纯 Rust **UDF (ECMA-167 / 1.02–2.60)** 只读文件系统解析（供 `.iso` 优先调用）
-  - `installer.rs` + `msi.rs` + `msi/` + `nsis_tree.rs` + `inno_tree.rs`：`.msi` 基于 `File`/`Component`/`Directory` 的精确安装目录树 + 原生 FDI CAB 顺序解压（无 MSI 表时回退通用 OLE CFB / `[MSI-Contents]` 视图），`.msp`/`.mst`/`.cfb`（OLE 复合文档 + 内嵌 CAB 自动展开）与 `.exe`（7z/RAR/ZIP SFX 及 NSIS / Inno Setup 逐文件目录树还原）只读拆包
+  - `inno_crypto.rs` + `inno_slices.rs`：Inno Setup 6.4+ 密码加密（PBKDF2-HMAC-SHA256（UTF-16LE 密码）+ XChaCha20）与旧版 RC4（SHA-1/MD5 盐）解密，以及外部 `.bin` 分片（`idska16`/`idska32`/`idskb32`）合并读取
+  - `installer.rs` + `msi.rs` + `msi/` + `nsis_tree.rs` + `inno_tree.rs`：`.msi` 基于 `File`/`Component`/`Directory` 的精确安装目录树 + 原生 FDI CAB 顺序解压（无 MSI 表时回退通用 OLE CFB / `[MSI-Contents]` 视图），`.msp`/`.mst`/`.cfb`（OLE 复合文档 + 内嵌 CAB 自动展开）与 `.exe`（7z/RAR/ZIP SFX 及 NSIS / Inno Setup 逐文件目录树还原）只读拆包；`msi/features.rs` 实现 `MsiFeatureFilter` 按 Feature 包含/排除（经 `Feature_Parent`/`FeatureComponents` 展开并给出警告），`msi/transform.rs` 纯 Rust 检查/解包 `.msp`（`[MSP-Contents]` / `[MSP-Transforms]`）并在临时副本上通过 `MsiDatabaseApplyTransformW` 应用 `.mst`/`.msp`（`ExtractOptions` 的 `msi_features`/`msi_patch`/`msi_transforms`/`msi_base`，仅核心 API）
+  - `fuzz_api.rs`：模糊测试探测入口（`probe_lzfse`、`probe_dmg`、`probe_virtual_disk`、`probe_diskfs`、`probe_inno_crypto`），供 `fuzz/fuzz_targets/fuzz_parsers.rs` 调用
 - `batch.rs`：批量压缩、批量解压与批量转换核心调度。
+- `composition.rs`：归档内容构成统计与风险提示（SFX 生成/解压端与 GUI 打开 SFX 共用）；包含压缩前智能分析（文件类型、BLAKE3 重复组与可节省字节、Top-N 目录/扩展名、Zstd 字典/规则/格式/压缩率推荐）。
+- `dict.rs`：Zstd 自定义字典（自动采样小文件 → `ZDICT_trainFromBuffer` 训练 → 以标准 skippable frame `0x184D2A5C` 内嵌到 `.zst`/`.tar.zst` 流首部，读取时自动提取）。
 - `scheduler.rs`：绑定 P/E 核的 Rayon 线程池、四级有界无锁流水线，以及小文件并发落盘批处理（`flush_buffered_writes`：单文件 ≤ **1 MiB** 先入内存缓冲，按 **512 个文件或 8 MiB** 触发一批，在线程池上并发 `CreateFile` + 预分配 + 写入）。
 - `smart.rs`：Smart Store（扩展名/魔数/Shannon 熵）与固实聚类排序（排序键依次为：目录优先 → 类型簇 → 扩展名 → **文件名（不含目录）** → 完整路径；按文件名这一级使跨目录的 `chunk.001`/`chunk.002` 等相似基名文件相邻）。
+- `strategy.rs`：扩展名/路径混合压缩策略规则（`CompressRule` 解析与格式化、`*`/`?`/`**` 路径通配、后匹配优先、每文件 `FileStrategy` 解析与档位级别映射）；被 ZIP（`resolve_zip_method`）与 7z（按解析策略分组固实块 / 非固实逐条目切换编码器）引擎调用，CLI `--rule`、模板与 GUI 共用。
 - `security.rs`：Zip Slip / ADS / 保留设备名 / 符号链接逃逸 / Zip Bomb 熔断器、RTLO 与双重扩展名/高危脚本风险检测、隐私模式系统残留文件过滤。
 - `password.rs`：基于 `OsRng` 的高熵随机密码生成器与离线弱口令/熵值评估。
-- `sm2_sign.rs`：国密 SM2（GM/T 0003-2012）+ SM3 密钥生成、文件签名与验签。
+- `sm2_sign.rs` + `sign.rs`：国密 SM2（GM/T 0003-2012）+ SM3 密钥生成、签名与验签；`sign.rs` 提供统一文件签名（Ed25519 + SHA-256 `.ed25519.sig`、ECDSA P-256 + SHA-256 `.p256.sig`、SM2 + SM3 `.sm2`，JSON 信封、类型自动识别、`generate_keypair` / `sign_file` / `verify_file`）。
+- `sm3_fast.rs`：AVX2 加速的 SM3 压缩实现（运行时探测，输出与标准一致）。
+- `sfx.rs` + `sfx_pe.rs` + `sfx_sign.rs`：SFX 包组装与尾部 manifest（`[stub PE][payload archive][manifest JSON][u32 LE len][magic "HZSFXT01"]`）、纯 Rust PE 资源重写（图标 `RT_ICON`/`RT_GROUP_ICON`、版本信息、保留原有资源并更新 PE 校验和）、可选 Authenticode 签名（调用 `signtool.exe`，自动探测 PATH / Windows Kits）。
+- `updater.rs`：自动更新（拉取并校验签名 `update.json`、WinHTTP 下载、大小/SHA-256/Ed25519/SM2 校验、便携版就地替换或 `msiexec` 安装；常量 `DEFAULT_UPDATE_MANIFEST_URL`、4 MiB 清单 / 2 GiB 下载 / 30 s 请求上限，编译期内置公钥 `BUILTIN_UPDATE_ED25519_PUBKEY` / `BUILTIN_UPDATE_SM2_PUBKEY`）。
+- `mount/mod.rs` + `mount/backends.rs`：只读挂载协调（盘符选择、`%LOCALAPPDATA%\HyperZip\mounts` 跨进程注册表、stop-event 卸载、`request_unmount` / `unmount`）与各格式读取后端（ZIP/7z 条目、ISO/UDF、VHD/VHDX、256 MiB 有界解压缓存）。
 - `par2.rs` + `par2/`：标准 PAR2 2.0 恢复集（切片级 Reed-Solomon，`.par2` 索引 + `.volXX+YY.par2` 恢复卷）生成、校验与修复（拆分 `gf.rs`、`md5.rs`、`packet.rs`、`parse.rs`、`create.rs`、`verify.rs`、`repair.rs`）。恢复块生成与修复的 RHS 累加/求解可走 D3D12 GPU 路径（`hyperzip_win::gf16_gpu`，需满足总量 ≥ 256 MiB、恢复块数 ≥ 32 与工作量阈值，`Par2CreateOptions::use_gpu` 控制创建，失败自动回退 CPU），并上报 `par2-create` / `par2-repair` 进度事件（GPU 步骤带 `(GPU)` 后缀）。
-- `split.rs`：分卷切分与 `MultiVolumeReader` 免拼接直读。
+- `split.rs`：分卷切分与 `MultiVolumeReader` 免拼接直读；`discover_volumes_checked` 校验分卷完整性、`next_split_volume_candidate` 查找下一分卷、`delete_archive_and_volumes` 删除归档及全部分卷。
 - `encoding.rs`：`chardetng` + `encoding_rs` 编码嗅探与实时重解码。
-- `hash.rs`：多线程 `BLAKE3` / `SHA-256` / `CRC32` 与清单导出校验。
+- `hash.rs`：多线程 `BLAKE3` / `SHA-256` / `SM3`（AVX2）/ `CRC32` 与清单导出校验，以及带进度的哈希 API。
 - `vault.rs`：基于 DPAPI 的本地密码本。
-- `config.rs`：共享配置 `HyperConfig`（`hyperzip.json`）、`Language`、`ThemeMode`、自定义右键菜单项（`ShellCustomItem` / `BuiltinShellItemOverride`）与便携模式探测。
+- `config.rs`：共享配置 `HyperConfig`（`hyperzip.json`）、`Language`、`ThemeMode`、自定义右键菜单项（`ShellCustomItem` / `BuiltinShellItemOverride`）与便携模式探测；包含 `EditOpenMode`（`builtin`/`external`）、`external_editor_command`、`compress_rules`、健康检查/更新/最近归档/默认关联等字段。
+- `types.rs`：`CompressOptions`（含 `zstd_dict`、`tar_hardlink_dedup`、策略规则等）、`ExtractOptions`（含 `msi_features` / `msi_patch` / `msi_transforms` / `msi_base`）等核心数据结构。
 - `content_search.rs`：GUI 与 CLI 共享的流式全文搜索辅助（文本候选白名单、有界条目读取、行号与命中片段匹配）。
 - `diff.rs`：归档逐条目对比（`added` / `removed` / `modified` / `size-changed` / `identical`）与增量补丁归档生成（CLI `diff` / `patch`）。
-- `health.rs`：打开归档后的后台完整性健康度扫描（CRC32 + 全量 BLAKE3，不落盘），并检测同目录是否已有 `.par2` 恢复集。
+- `health.rs`：打开归档后的后台完整性健康度扫描（逐条目读取并校验 CRC32，不落盘；加密条目在提供密码本密码前跳过），并检测同目录是否已有 `.par2` 恢复集；大归档（≥ 32 MiB）复用带指纹的缓存（`health_cache.json`，最多 256 条，指纹 = mtime + size + 头尾各 64 KiB FNV-1a，`HEALTH_CACHE_MIN_SIZE`）。
 - `progress.rs`：超大单文件流式进度限流上报（默认 100 ms 一次），`CancelToken::flag()` 共享取消标志；字节级限流进度同样覆盖 ZIP 并行压缩/解压批次与 7z 固实块读取。
 - `theme.rs`：Material Design 3 色板生成、对比度计算等共享主题数学（GUI 与预设共用）。
 
-### `crates/hyperzip-shell` & `crates/hyperzip-cli`
+### `crates/hyperzip-shell`、`crates/hyperzip-cli` 与 `crates/hyperzip-sfx-stub`
 - `hyperzip-shell`：纯 Rust `windows-rs` 实现的 Windows 11 一级右键菜单 COM 扩展。
-- `hyperzip-cli`：`hzip.exe` 命令行入口（`cli/` 参数定义、`commands/` 各子命令实现、`bench.rs` 格式/级别对比基准与报告导出），覆盖压缩/解压/列表/校验/重命名/注释、批量处理、哈希清单、国密 SM2 签名、PAR2、分卷、密码本、模板、归档对比/增量补丁/只读转封装，并提供 `--json` NDJSON 进度输出。`hyperzip-cli` 与 `hyperzip-gui` 均以 `mimalloc` 作为全局分配器（`#[global_allocator]`）。
+- `hyperzip-cli`：`hzip.exe` 命令行入口（`cli/` 参数定义、`commands/` 各子命令实现，含 `mount.rs`、`sfx.rs`、`update_manifest.rs`，`bench.rs` 格式/级别对比基准与报告导出），覆盖压缩/解压/列表/校验/重命名/注释、批量处理、哈希清单、国密 SM2 签名、PAR2、分卷、密码本、模板、归档对比/增量补丁/只读转封装、SFX 生成、只读挂载（`mount` / `unmount` / `mounts`）与发布用 `update-manifest`，并提供 `--json` NDJSON 进度输出。`hyperzip-cli` 与 `hyperzip-gui` 均以 `mimalloc` 作为全局分配器（`#[global_allocator]`）。
+- `hyperzip-sfx-stub`：极简 Win32 GUI 自解压启动器（无 egui / 无 clap，仅链接 `hyperzip-core`）。按 `GetUserDefaultUILanguage` 显示中/英/日界面，读取尾部 manifest 定位载荷，展示构成标签并对高风险内容确认，委托 `hyperzip-core` 解压（默认同名子目录、继承 MotW、解压后可选运行命令），并支持 `--silent [-o DIR] [-p PASSWORD] [--no-run]` 无头模式。
 
 ### `crates/hyperzip-gui`（桌面端 — 独立无黑框 GUI）
 分为状态逻辑（`src/app/`）和界面（`src/ui/`）两部分，方便维护和自定义 UI：
 - `src/app/`（状态与逻辑层）：
   - `app/mod.rs` + `app/state.rs` + `app/launch.rs` + `app/lifecycle.rs` + `app/appearance.rs` + `app/clipboard.rs` + `app/vault.rs`：状态结构、`LaunchAction` 分发、生命周期、外观/材质同步、剪贴板、密码本与 `eframe::App::update` 入口。
-  - `app/worker.rs` + `app/worker/`：后台任务调度；`worker.rs` 保留路径/筛选/排序辅助函数，`app/worker/` 按浏览、解压、压缩、维护、剪贴板、搜索、预览、事件轮询拆分。
+  - `app/tabs.rs` + `app/single_instance.rs` + `app/window_activation.rs`：多标签页状态（重排、中键关闭、拖出为新窗口）、单实例命名管道转发（路径作为新标签打开，`--new-window` 强制新窗口）、窗口激活。
+  - `app/nested.rs` + `app/thumbnails.rs`：嵌套归档浏览（包内归档只读打开，最多 2 GiB / 8 层，临时缓存与面包屑）与缩略图生成（最大边 256 px、缓存 300 条、2 个工作线程与尺寸保护阈值）。
+  - `app/hash_history.rs` + `app/update.rs`：哈希历史（`hash_history.json`，最多 200 条）与自动更新界面状态（检查/下载/验签/安装驱动）。
+  - `app/worker.rs` + `app/worker/`：后台任务调度；`worker.rs` 保留路径/筛选/排序辅助函数，`app/worker/` 按浏览、解压、压缩、维护、剪贴板、搜索、预览、事件轮询拆分，另含 `drop.rs`（跨归档拖放/追加）、`edit.rs`（包内编辑器保存与临时文件管理）、`external_app.rs`（Office/ODF/CSV/TSV 调用系统默认程序往返重压，上限 256 MiB）。
   - `app/queue.rs`：后台批处理任务队列（压缩/解压排队、并发上限、速度限制与完成通知/自动关机）；任务启动时立即投递 `stage = "prepare"` 初始进度事件，避免首个文件扫描阶段无进度反馈。
   - `src/filter.rs`（由 `lib.rs` 导出，`app/mod.rs` 引入）：Everything 风格高速筛选器（支持空格 AND、`|` OR、`!`/`-` 排除、`*`/`?` 通配符、引号短语、`ext:`、`file:`/`folder:`、`size:`/`pisize:`、`dm:`/`dc:`/`da:`、`path:` 及正则模式）。
   - `app/helpers.rs`：路径去重计算、Explorer 定位与字节格式化。
 - `src/ui/`（独立 UI 层）：
-  - `ui/mod.rs` + `main_window.rs`（`main_window/` 子模块） / `toolbar.rs` / `panels.rs` / `adv_search.rs` / `batch_convert.rs` / `browser_actions.rs`：主窗口布局、工具栏、状态面板、高级搜索、批量转换与浏览器交互方法。
-  - `ui/dialogs.rs` + `ui/dialogs/`：模态对话框入口与各职责子模块（通用弹窗、压缩、哈希、恢复、密码本、设置及 `settings/` 子模块、密码提示、操作确认与外壳集成）；压缩对话框的密码输入行按可用宽度自适应（窄宽度下生成按钮换行），显示/隐藏眼睛按钮内联绘制并带悬停高亮。
+  - `ui/mod.rs` + `main_window.rs`（`main_window/` 子模块：`tab_bar.rs` 标签栏、`shortcuts.rs` 全局快捷键、`content_search.rs` / `search_bar.rs` / `search_popups.rs` / `status_bar.rs` / `toolbar.rs` / `workspace.rs`） / `toolbar.rs` / `panels.rs` / `adv_search.rs` / `batch_convert.rs` / `browser_actions.rs`：主窗口布局、工具栏、状态面板、高级搜索、批量转换与浏览器交互方法。
+  - `ui/dialogs.rs` + `ui/dialogs/`：模态对话框入口与各职责子模块（通用弹窗、压缩、哈希 `hash_dialog.rs`、恢复、密码本、只读挂载 `mount.rs`、设置及 `settings/` 子模块（含 `update.rs` 更新设置）、密码提示、操作确认与外壳集成）；压缩对话框的密码输入行按可用宽度自适应（窄宽度下生成按钮换行），显示/隐藏眼睛按钮内联绘制并带悬停高亮。
+  - `ui/grid.rs` + `ui/editor.rs`：缩略图网格视图（`Ctrl+G`，漫画归档默认网格打开）与内置模态文本编辑器（`Ctrl+S` 写回、> 4 MiB 只读）。
   - `ui/quick_task.rs`：资源管理器右键快捷任务的紧凑进度窗。
   - `ui/table.rs`：O(1) 百万级条目虚拟滚动表格（含关键字/正则实时筛选与 100 万条目压测入口）。
   - `ui/preview.rs` + `ui/preview/`：内置轻量预览器（`syntect` 代码高亮、JSON、Markdown、图片、Hex）。
@@ -166,3 +192,42 @@ flowchart LR
 3. 随后到达的进程成为 **Follower**，追加路径到队列后立即静默退出。
 4. 窗口结束后 Leader 读取全部去重路径、删除队列文件，一次性执行压缩。
 5. 若调用来自 Win11 `hyperzip_shell.dll` COM 扩展（已通过 `IShellItemArray` 一次性传入多个路径），则直接跳过等待窗口。
+
+---
+
+## 6. 只读挂载架构（WinFsp）
+
+`hzip mount`、`hzip unmount`、`hzip mounts` 与 GUI「只读挂载（WinFsp）」共享 `hyperzip-core::mount` 和 `hyperzip-win::winfsp_mount`：
+
+1. **后端准备**（`mount/backends.rs`）：按扩展名选择 ZIP / 7z（条目树 + 解压读取器）、ISO（UDF/ISO 9660）、VHD/VHDX（虚拟盘块读取）；Stored ZIP 条目、UDF 文件、VHD/VHDX 原始区间与空文件直接按字节区间读取（零拷贝），压缩/加密条目首次读取时解压一次并进入有界内存缓存（上限 256 MiB）。
+2. **文件系统回调**（`winfsp_mount/imp.rs`）：运行时 `LoadLibrary` 系统已安装的 `winfsp-x64.dll`，注册只读 FUSE 回调（`GetVolumeInfo` / `GetFileInfo` / `ReadDirectory` / `Open` / `Read` / `Cleanup` / `Close`），不提供任何写入入口。
+3. **盘符与生命周期**：默认从 `Z:` 向前扫描第一个空闲盘符；挂载成功后向 `%LOCALAPPDATA%\HyperZip\mounts` 写入记录（盘符、归档、stop-event、标签、PID），同时创建名为 stop-event 的命名事件；`hzip unmount` / GUI 通过该事件请求卸载。
+4. **事件输出**：CLI 输出 `mounted` / `unmount` JSON 事件，`mounts --json` 输出记录数组。
+
+---
+
+## 7. SFX 结构与自动更新签名链
+
+### 7.1 SFX 包布局与 PE 改写
+
+`hzip sfx` 产物为以下拼接结构（`crates/hyperzip-core/src/sfx.rs`）：
+
+```text
+[stub PE (hyperzip-sfx-stub.exe)]
+[payload archive (7z AES-256/头加密 或 zip)]
+[manifest JSON]
+[u32 LE: manifest 长度]
+["HZSFXT01"]
+```
+
+- 解析时从文件尾部读取 magic 与长度即可精确定位 manifest 和载荷（追加 Authenticode 证书表后仍可通过原偏移定位）；读取器亦可把 SFX 当普通归档浏览/解压。
+- `sfx_pe.rs` 以纯 Rust 改写 stub 的 PE 资源段：添加/替换图标（`RT_ICON` / `RT_GROUP_ICON`）与版本信息（`VS_VERSION_INFO`），保留 stub 原有资源并重算 PE 校验和。`sfx_sign.rs` 可选调用 `signtool.exe`（自动探测 PATH / Windows Kits 或 `HYPERZIP_SIGNTOOL`）做 Authenticode 签名与 RFC 3161 时间戳。
+
+### 7.2 update.json 校验与安装流程
+
+1. **获取清单**：`updater.rs` 通过 WinHTTP 拉取 `update_manifest_url`（默认 `https://github.com/ns2250225/hyperZip/releases/latest/download/update.json`，上限 4 MiB，超时 30 秒）。
+2. **验签清单**：解析 `{ payload, signature: { ed25519, sm2 } }`，分别用编译期内置公钥（`HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`）与配置公钥（`update_ed25519_pubkey` / `update_sm2_pubkey`）对 **payload 原始字节** 验签；没有任何受信任密钥通过即拒绝。
+3. **筛选资产**：按 `update_channel` 与版本比较选择 `assets[]`（`kind` 为 `portable-zip` / `exe` / `zip` / `msi`）。
+4. **下载并校验资产**：WinHTTP 下载（上限 2 GiB）→ 校验大小、SHA-256 与资产级 Ed25519/SM2 分离签名。
+5. **安装**：便携版/可执行版通过同目录改名替换当前 exe（下次启动清理残留旧 exe）；`msi` 调用 `msiexec`。
+6. **发布侧生成**：`.github/workflows/release.yml` 调用 `hzip update-manifest`（私钥来自 `HYPERZIP_UPDATE_ED25519_SK` / `HYPERZIP_UPDATE_SM2_SK`）生成并上传 `dist/update.json`，详见 [`building-and-release.md`](./building-and-release.md)。

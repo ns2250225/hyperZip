@@ -1,6 +1,6 @@
 # 安全与隐私
 
-本文档介绍 **HyperZip** 的安全与隐私功能：下载溯源标记、伪装文件名识别、隐私打包、密码本解锁、强密码生成。
+本文档介绍 **HyperZip** 的安全与隐私功能：下载溯源标记、伪装文件名识别、加密强度识别、隐私打包、密码本解锁、强密码生成、自动更新与文件签名校验、包内编辑临时副本。
 
 ---
 
@@ -37,6 +37,12 @@ HyperZip 通过运行时动态加载（`LoadLibraryW`）接入 Windows 原生反
   - 动态加载 `amsi.dll`；模块句柄、导出函数表与 `AmsiInitialize` 上下文在进程内初始化一次并缓存复用，每次扫描仅创建/关闭独立会话（Session）后调用 `AmsiScanBuffer`，避免逐文件重复加载 DLL 与初始化上下文的开销。
   - 对 ≤ 16 MiB 的解压文件缓冲区进行扫描；若检测到威胁，立即删除该落地文件并返回 `ThreatDetected` 错误。
 
+### 1.4 归档加密强度识别（弱加密警告）
+打开加密归档时，GUI 会显示加密徽标（如 `AES-256`）；若归档仅使用传统 ZipCrypto 加密，`ArchiveEncryption::is_weak()` 会将其标记为弱加密并在界面中提示：ZipCrypto 容易被已知明文攻击破解，建议改用 AES-256（`.zip` AES-256 或 `.7z` AES-256 + 头加密）重新打包。
+
+### 1.5 自解压包构成确认与 Authenticode 签名
+`hzip sfx` 与 GUI 生成自解压包前会先统计文件构成（文档/图片/音视频/压缩包/可执行或脚本），并给出风险提示：包含可执行文件、脚本（`.exe`/`.ps1`/`.bat` 等）、双重扩展名或 RTLO 伪装时要求确认。解压端 stub 同样显示构成标签并对高风险内容弹出确认框。生成 `.exe` 默认未签名，可能触发 SmartScreen 警告；可选用 PFX 证书或本机证书（`--sign-cert` / `--sign-thumbprint`）通过 `signtool.exe` 做 Authenticode 签名并加时间戳。
+
 ---
 
 ## 2. 隐私保护
@@ -58,6 +64,14 @@ HyperZip 通过运行时动态加载（`LoadLibraryW`）接入 Windows 原生反
 ### 2.3 压缩后删除原文件
 加密打包并勾选 **“完成后删除源文件”**（`delete_sources_after_compress` / `--delete-sources`）时，打包成功后会普通删除源文件/目录（不做多遍覆写，删除后不可通过回收站恢复，请谨慎勾选）。
 
+### 2.4 包内编辑、外部程序往返与临时副本
+在归档内双击文本/配置条目编辑回写（内置编辑器或外部编辑器），或用系统默认程序编辑 Office/ODF/CSV/TSV 再重压回归档时：
+
+- 条目内容会先解密/解压到临时文件供编辑器打开；保存后检测变更并写回归档（ZIP / 7z / TAR 系列通过重建归档再原子替换）。
+- **只读归档**（例如嵌套归档浏览中打开的包内包、只读格式）只允许预览，不提供写回。
+- 内置编辑器对 **> 4 MiB** 的条目只读展示；调用外部程序往返上限为 **256 MiB**。
+- 存在未写回修改时关闭会弹出确认，避免误丢改动；临时文件在关闭/写回后清理。
+
 ---
 
 ## 3. 密码本与强密码生成
@@ -77,7 +91,30 @@ HyperZip 通过运行时动态加载（`LoadLibraryW`）接入 Windows 原生反
 
 ---
 
-## 4. 相关配置字段（`hyperzip.json`）
+## 4. 自动更新、文件签名与只读挂载安全
+
+### 4.1 自动更新清单与签名校验
+- **默认清单地址**：`https://github.com/ns2250225/hyperZip/releases/latest/download/update.json`，可在设置中改用自定义 `update_manifest_url`。
+- **清单结构**：`{ "payload": "<原文>", "signature": { "ed25519": "<hex>", "sm2": "<hex>" } }`，签名为对 `payload` **原始字节** 的 Ed25519 和/或 SM2 签名；`payload` 内包含 `version`、`channel`、`notes`、`published_at` 与 `assets[]`（`name`、`kind`、`url`、`size`、`sha256`、`ed25519`、`sm2`）。
+- **受信任密钥**：编译期内置公钥（构建时通过 `HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY` 固定）以及配置项 `update_ed25519_pubkey` / `update_sm2_pubkey`。**若没有任何受信任密钥能验证清单签名，直接拒绝该更新**，不存在“允许未签名更新”的回退。
+- **资产校验**：下载通过 WinHTTP（默认清单与发布资源均为 HTTPS；完整性最终依赖签名而非传输层），完成后校验大小、SHA-256 以及资产自身的 Ed25519 / SM2 分离签名，全部通过后才进入安装阶段。
+- **安装行为**：便携版通过同目录改名替换当前 `HyperZip.exe`（下次启动清理残留旧文件）；`msi` 资产调用 `msiexec` 安装。`auto_update_install` 默认关闭（发现更新先征得确认），开启后自动下载、验签并替换；`update_channel` 可在 `stable` / `beta` 间切换。
+- **资源上限**：清单最大 4 MiB，下载最大 2 GiB，单次请求超时 30 秒。
+
+### 4.2 本地文件签名与哈希
+- **统一签名格式**：Ed25519 + SHA-256（默认 `.ed25519.sig`）、ECDSA P-256 + SHA-256（`.p256.sig`）与国密 SM2 + SM3（`.sm2`），公私钥生成、签名、验签走同一套 API（`generate_keypair` / `sign_file` / `verify_file`），签名文件为 JSON 信封，GUI 哈希弹窗可自动识别类型。
+- **SM3 加速**：SM3 提供 AVX2 加速路径，输出与标准 SM3 完全一致。
+- **私钥保管**：CLI `hzip sm2` 支持 `--key-file`、`HYPERZIP_SM2_SECRET_KEY` 或 `--secret-key-stdin`，避免明文出现在命令行历史中；GUI 可生成新密钥对。
+- **哈希历史**：GUI 的哈希历史保存在本地 `hash_history.json`（最多 200 条），仅记录文件路径、算法、结果与时间，不会上传。
+
+### 4.3 只读挂载安全
+- 通过 WinFsp 挂载的盘符为严格只读，不提供任何写入/删除回调；压缩或加密条目解压后只进入进程内有界内存缓存（上限 256 MiB）。
+- 跨进程挂载注册表 `%LOCALAPPDATA%\HyperZip\mounts` 只保存盘符、归档路径、stop-event 名称、卷标与进程 PID，**不保存密码**。
+- 挂载依赖系统已安装的 WinFsp 2.x（运行时动态加载 `winfsp-x64.dll`），未安装时不会静默降级为可写方式。
+
+---
+
+## 5. 相关配置字段（`hyperzip.json`）
 
 | 字段 | 所属结构 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -99,7 +136,20 @@ HyperZip 通过运行时动态加载（`LoadLibraryW`）接入 Windows 原生反
 | `security.trusted_archives` | `SecurityPolicy` | `[]` | 已显式信任的归档绝对路径列表（会话内跳过强风险确认框） |
 | `require_windows_hello_for_vault` | `HyperConfig` | `false` | 查看/管理密码本需要 Windows Hello 验证 |
 | `auto_try_vault` | `HyperConfig` | `true` | 打开/解压加密归档时自动尝试 DPAPI 密码本 |
-| `delete_archive_after_extract` | `HyperConfig` | `false` | 解压完成后自动删除源压缩包 |
+| `delete_archive_after_extract` | `HyperConfig` | `false` | 解压完成后自动删除源压缩包及全部关联分卷 |
+| `auto_health_check` | `HyperConfig` | `true` | 打开归档后自动运行后台完整性健康检查 |
+| `auto_health_check_large_files` | `HyperConfig` | `false` | 自动健康检查时是否也校验 > 32 MB 的条目（大归档默认跳过以保持打开速度；手动重检始终校验全部条目） |
+| `record_recent_archives` | `HyperConfig` | `true` | 是否把打开的归档写入最近列表（最多 15 条） |
+| `auto_update_check` | `HyperConfig` | `true` | 启动时检查更新（仅验证签名后的清单） |
+| `auto_update_install` | `HyperConfig` | `false` | 发现更新后自动下载、验签并就地替换（默认需手动确认） |
+| `update_channel` | `HyperConfig` | `"stable"` | 更新通道（`"stable"` / `"beta"`） |
+| `update_manifest_url` | `HyperConfig` | GitHub latest `update.json` | 自定义更新清单地址（空 = 内置默认地址） |
+| `update_ed25519_pubkey` | `HyperConfig` | `""` | 额外信任的 Ed25519 更新公钥（十六进制） |
+| `update_sm2_pubkey` | `HyperConfig` | `""` | 额外信任的 SM2 更新公钥（SEC1 十六进制） |
+| `edit_open_mode` | `HyperConfig` | `"builtin"` | 包内双击文本/配置条目时的编辑方式：`"builtin"`（内置编辑器）或 `"external"`（外部编辑器并自动写回） |
+| `external_editor_command` | `HyperConfig` | `""` | 外部编辑器命令行；空 = 系统默认程序，`{file}` 会替换为临时文件路径（否则把路径追加为最后一个参数） |
+| `default_archive_exts` | `HyperConfig` | `[]` | 用户指定由 HyperZip 作为默认打开方式的归档扩展名（如 `".zip"`），GUI 启动时重新应用关联 |
+| `compress_rules` | `HyperConfig` | `[]` | GUI 压缩对话框上次使用的混合压缩策略规则 |
 | `ui_scale` | `HyperConfig` | `1.0` | 全局界面缩放倍率（`0.75`–`1.75`） |
 | `color_mode` | `HyperConfig` | `"auto"` | 外观明暗偏好（`"auto"` / `"light"` / `"dark"`） |
 | `language` | `HyperConfig` | `zh-cn` | 界面语言（内置 `zh-cn` / `en-us` / `ja-jp`，无外部语言包导入） |

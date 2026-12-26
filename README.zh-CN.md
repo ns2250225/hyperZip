@@ -26,23 +26,25 @@
 
 ## 项目简介
 
-**HyperZip** 是一款使用 Rust 编写的 Windows 压缩与归档管理工具（`.rar` 只读解压通过 `libunrar` 提供）。桌面端、`hzip` 命令行与 Win11 右键扩展共用 `hyperzip-core`、`hyperzip-win`、`hyperzip.json` 配置与 DPAPI 加密密码本（`vault.dpapi.json`）。
+**HyperZip** 是一款使用 Rust 编写的 Windows 压缩与归档管理工具（`.rar` 只读解压通过 `libunrar` 提供）。桌面端、`hzip` 命令行与 Win11 右键扩展共用 `hyperzip-core`、`hyperzip-win`、`hyperzip.json` 配置与 DPAPI 加密密码本（`vault.dpapi.json`）；生成的自解压包由随包分发的 `hyperzip-sfx-stub.exe` 启动。
 
 | 组件 | 产物 | 说明 |
 | :--- | :--- | :--- |
 | **桌面端** | `HyperZip.exe` | 独立 egui / eframe 原生 GUI，零 WebView 依赖，静态 CRT 链接，单文件便携运行 |
 | **命令行工具** | `hzip.exe` | 面向脚本自动化的高性能 CLI，支持 NDJSON 结构化进度输出 |
 | **Win11 右键扩展** | `hyperzip_shell.dll` | 原生 `IExplorerCommand` 一级右键菜单 COM 组件，自动读取已注册的 `HyperZip.exe` 并唤起 |
+| **自解压启动器** | `hyperzip-sfx-stub.exe` | 极简 Win32 GUI stub，`hzip sfx` / GUI 生成 `.exe` 自解压包时嵌入载荷与清单 |
 
 ---
 
 ## 主要功能
 
-- **硬件加速与大小核调度**：运行时自动探测 SIMD 指令集（`AVX2` / `AES-NI` / `PCLMULQDQ`），支持 Windows P/E 大小核绑核（全核 / 仅 P 核 / 仅 E 核后台模式）、NTFS `SetEndOfFile` 空间预分配与顺序预读提示；ZIP 采用 libdeflate 并行压缩与流式写盘、pigz 式大文件多线程 Deflate，`.gz` / `.tar.gz` 采用并行 Gzip，`.zst` / `.tar.zst` 启用自适应窗口 LDM，`.7z` / `.tar.*` 小文件批量并发落盘，并启用 `mimalloc` 全局分配器与 fat-LTO 发布构建。
-- **30 种格式与智能策略**：主流归档完整读写、复合 `.tar.*`（含 `.tar.br`）零临时文件流式编解码、`.lz4`/`.br` 单流读写、`.iso`（UDF ECMA-167 / ISO 9660 / Joliet）及 `.msi` / `.exe` SFX / NSIS / Inno 安装包只读拆包；内置 Smart Store / Smart Extract 与跨平台文件名编码识别。
-- **安全、隐私与容错恢复**：默认拦截 Zip Slip、Zip Bomb、符号链接逃逸、RTLO 双向反转字符与双重扩展名；支持 MotW (`:Zone.Identifier`) 继承、Windows Defender / AMSI 扫描、隐私模式打包、Windows Hello 密码本解锁；支持损坏归档抢救、分卷免拼接直读与并发哈希校验（`BLAKE3` / `SHA-256` / `CRC32`）。
-- **共享工作流**：支持在压缩包内直接添加或删除条目（ZIP / 7z / TAR 系列）、解压冲突策略（每次询问 / 覆盖 / 跳过 / 自动重命名）、哈希计算与校验清单弹窗、后台任务队列（并发上限、速度限制、完成通知、自动关机）、标准 **PAR2 恢复集**（生成 / 校验 / 修复，大样本自动启用 D3D12 GPU 加速，CLI 同样可用）、打开归档后自动运行的后台“完整性健康度”面板，以及压缩包对比与增量补丁生成。
-- **Windows 原生桌面体验**：百万级条目虚拟滚动、Everything 风格实时筛选、流式全文搜索（按条目有界读取、可取消、命中可预览）、免解压预览（`Space` / 双击，支持代码高亮、JSON、Markdown、图片与 Hex）、系统剪贴板 `CF_HDROP` 文件粘贴与复制（`Ctrl+V` 粘贴文件到压缩列表、复制选中条目到资源管理器）、虚拟文件流拖出（直接按住已选中的列表行拖到资源管理器/桌面，或按住「拖出」按钮）、`ITaskbarList3` 任务栏进度同步与无黑框紧凑进度窗。
+- **硬件加速与大小核调度**：运行时自动探测 SIMD 指令集（`AVX2` / `AES-NI` / `PCLMULQDQ`），支持 Windows P/E 大小核绑核（全核 / 仅 P 核 / 仅 E 核后台模式）、NTFS `SetEndOfFile` 空间预分配与顺序预读提示；ZIP 采用 libdeflate 并行压缩与流式写盘、pigz 式大文件多线程 Deflate，`.gz` / `.tar.gz` 采用并行 Gzip，`.zst` / `.tar.zst` 启用自适应窗口 LDM，`.7z` / `.tar.*` 小文件批量并发落盘，SM3 提供 AVX2 加速路径，并启用 `mimalloc` 全局分配器与 fat-LTO 发布构建。
+- **30 种格式与智能策略**：主流归档完整读写、复合 `.tar.*`（含 `.tar.br`）零临时文件流式编解码、`.lz4`/`.br` 单流读写、`.iso`（UDF ECMA-167 / ISO 9660 / Joliet）、`.dmg`（UDIF raw/zlib/bzip2/LZFSE）、`.vhd`/`.vhdx`（固定/动态 + MBR/GPT）及 `.msi`/`.msp`/`.mst`/`.exe` SFX / NSIS / Inno（含加密安装包与外部 `.bin` 分片）安装包只读拆包，并可直接浏览 DMG/VHD/VHDX 分区内的 FAT/exFAT/NTFS 文件；支持生成单文件 `.exe` 自解压包（`hzip sfx` 与 GUI 的 EXE (SFX) 格式，内置极简 Win32 GUI stub，可嵌入自定义图标、版本信息并可选用 Authenticode 签名）；内置 Smart Store / Smart Extract、压缩前智能分析建议（重复文件、空间占用 Top-N、字典/格式/压缩率推荐）与按扩展名/路径的混合压缩策略规则（如 `*.log=zstd:ultra`、`*.png=store`、`*.db=lzma2`）、TAR 硬链接去重与跨平台文件名编码识别。
+- **只读挂载与签名自动更新**：`hzip mount` / `hzip unmount` / `hzip mounts` 与 GUI「只读挂载（WinFsp）」可把 `.zip` / `.7z` / `.iso` / `.vhd` / `.vhdx` 挂载为只读盘符（需 WinFsp 2.x；未压缩数据零拷贝直读，压缩条目使用有界 256 MiB 内存缓存）；设置中支持签名自动更新（校验 Ed25519 / SM2 签名的 `update.json` 与安装包，支持便携版就地替换或 `.msi` 安装，发布流水线通过 `hzip update-manifest` 生成签名清单）。
+- **安全、隐私与容错恢复**：默认拦截 Zip Slip、Zip Bomb、符号链接逃逸、RTLO 双向反转字符与双重扩展名；支持 MotW (`:Zone.Identifier`) 继承、Windows Defender / AMSI 扫描、隐私模式打包、Windows Hello 密码本解锁；识别归档加密强度并提示传统 ZipCrypto 弱加密；支持损坏归档抢救、分卷免拼接直读（含 RAR5 / 传统 RAR / 分卷 ZIP / 编号分卷）与并发哈希校验（`BLAKE3` / `SHA-256` / `SM3` / `CRC32`），以及 Ed25519 / ECDSA P-256 / SM2 统一文件签名与验签。
+- **共享工作流**：支持在压缩包内直接添加或删除条目（ZIP / 7z / TAR 系列）以及**包内文本/配置编辑回写**（内置编辑器或外部编辑器自动写回；Office/ODF/CSV/TSV 可调用系统默认程序编辑后自动重压回归档）、跨归档拖拽条目、解压冲突策略（每次询问 / 覆盖 / 跳过 / 自动重命名）、“解压并删除原包”（同时清理全部分卷）、哈希计算与校验清单弹窗（含历史记录与一键导出 `<文件>.<算法>` 校验文件）、后台任务队列（并发上限、速度限制、完成通知、自动关机）、标准 **PAR2 恢复集**（生成 / 校验 / 修复，大样本自动启用 D3D12 GPU 加速，CLI 同样可用）、打开归档后自动运行的后台“完整性健康度”面板（大归档复用带指纹的扫描缓存），以及压缩包对比与增量补丁生成。
+- **Windows 原生桌面体验**：多标签页（拖动重排、中键关闭、拖出为新窗口、`Ctrl+Tab` / `Ctrl+1..9` / `Ctrl+W`）与单实例转发（资源管理器打开的文件自动作为新标签打开，`--new-window` 可强制新窗口）、嵌套归档逐层浏览（双击包内归档，最多 8 层 / 2 GiB）、百万级条目虚拟滚动、Everything 风格实时筛选、流式全文搜索（按条目有界读取、可取消、命中可预览）、缩略图网格视图（`Ctrl+G`）、免解压预览（`Space` / 双击，支持代码高亮、JSON、Markdown、图片与 Hex）、系统剪贴板 `CF_HDROP` 文件粘贴与复制、虚拟文件流拖出与自定义拖放目标（可直接把条目拖到另一个归档标签/窗口）、`ITaskbarList3` 任务栏进度同步与无黑框紧凑进度窗。
 - **主题与多语言**：内置 9 套兼容预设强调色种子、Mica / Mica Alt / Acrylic 原生窗口材质、透明度/圆角/行高微调、基于单一 `#RRGGBB` 种子的强调色派生，以及 `ui_scale`（`75%`–`175%`，快捷键 `Ctrl +/-/0`）与 `language` 配置，内置简体中文 / English / 日本語界面（无需外部语言包或运行时导入）。
 
 ---
@@ -53,6 +55,7 @@
 
 - Windows 10 (21H2+) 或 Windows 11，`x86_64`
 - 无需运行时、WebView2 或安装程序 —— 便携包就是一个 zip
+- 可选：只读挂载功能需要安装 [WinFsp 2.x](https://winfsp.dev/)（`winfsp-x64.dll`）
 
 ### 便携包
 
@@ -60,7 +63,7 @@
 2. 解压到任意目录（例如 `D:\Tools\HyperZip`）。
 3. 双击 `HyperZip.exe` 启动桌面端，或在终端中调用 `hzip.exe`。
 
-解压后目录包含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll` 与 `portable.flag`。
+解压后目录包含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`hyperzip-sfx-stub.exe` 与 `portable.flag`（`hyperzip-sfx-stub.exe` 供 `hzip sfx` / GUI 生成自解压包时使用）。
 
 ---
 
@@ -79,6 +82,10 @@ hzip info
 # E 核极速压缩与智能解压
 hzip a backup.zip ./src --preset fast --core-mode e-only
 hzip x backup.zip -o ./out --smart
+
+# 生成自解压包 / 把归档挂载为只读盘符（后者需 WinFsp 2.x）
+hzip sfx setup.exe .\dist -p "S3cret!"
+hzip mount archive.zip -d X
 ```
 
 全部子命令与参数见 [`hzip` 命令行参考手册](./docs/zh-cn/user-guide/cli-guide.md)。
@@ -103,10 +110,12 @@ hzip x backup.zip -o ./out --smart
 ```powershell
 cargo test --workspace
 cargo run -p hyperzip-gui --bin hyperzip
-cargo build --release --workspace
+
+# 一键本地打包（与 GitHub Actions release.yml 流程一致）
+.\scripts\package-local.ps1
 ```
 
-工具链要求、打包步骤与发布流水线详见 [构建与发布指南](./docs/zh-cn/developer-guide/building-and-release.md)。
+打包产物位于 `dist\portable\HyperZip.exe` 与 `dist\HyperZip-win-x64.zip`（请勿直接双击 `hyperzip-sfx-stub.exe`）。工具链要求、手动打包步骤与发布流水线详见 [构建与发布指南](./docs/zh-cn/developer-guide/building-and-release.md)。
 
 ---
 
@@ -119,9 +128,9 @@ cargo build --release --workspace
 
 | 文档 | 适用对象 | 内容说明 |
 | :--- | :--- | :--- |
-| [**安全与隐私**](./docs/zh-cn/user-guide/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello |
-| [**支持格式与智能策略**](./docs/zh-cn/user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Store/Extract、编码识别、分卷直读、容错恢复与路线图 |
-| [**`hzip` 命令行参考手册**](./docs/zh-cn/user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
+| [**安全与隐私**](./docs/zh-cn/user-guide/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello、弱加密识别、自动更新与签名校验、包内编辑临时副本 |
+| [**支持格式与智能策略**](./docs/zh-cn/user-guide/formats.md) | 所有用户 | 30 种格式说明（含 DMG/VHD/VHDX 文件系统浏览、Inno 加密与分片、MSI 特性/补丁）、Smart Store/Extract、智能建议、只读挂载、编码识别、分卷直读与容错恢复 |
+| [**`hzip` 命令行参考手册**](./docs/zh-cn/user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令（含 `sfx` / `mount` / `update-manifest`）、常用参数、哈希/恢复/密码本及脚本用法 |
 | [**性能对比实测**](./docs/zh-cn/user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Bandizip 8.03、官方 zstd 1.5.7、pigz 2.8、WinRAR 7.30 的实测对比 |
 | [**主题系统与外观指南**](./docs/zh-cn/user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、外观微调与强调色派生 |
 
@@ -129,8 +138,8 @@ cargo build --release --workspace
 
 | 文档 | 适用对象 | 内容说明 |
 | :--- | :--- | :--- |
-| [**系统架构设计文档**](./docs/zh-cn/developer-guide/architecture.md) | 开发者 / 贡献者 | Workspace 分层、源码模块说明、无锁流水线、安全校验阈值与 Shell 合并原理 |
-| [**构建与发布指南**](./docs/zh-cn/developer-guide/building-and-release.md) | 开发者 / 维护者 | 本地构建、便携包打包、MSI/Winget 模板与 GitHub Actions 发布流水线 |
+| [**系统架构设计文档**](./docs/zh-cn/developer-guide/architecture.md) | 开发者 / 贡献者 | Workspace 分层、源码模块说明、无锁流水线、安全校验阈值、WinFsp 只读挂载、SFX/自动更新签名链与 Shell 合并原理 |
+| [**构建与发布指南**](./docs/zh-cn/developer-guide/building-and-release.md) | 开发者 / 维护者 | 本地构建、便携包打包（含 SFX stub）、MSI/Winget 模板与 GitHub Actions 发布流水线（含 `update.json` 签名） |
 | [**界面翻译指南**](./docs/zh-cn/developer-guide/i18n-locales.md) | 译者 / 社区贡献者 | 内置多语言说明（`ui/i18n.rs`）与翻译规范 |
 
 ---

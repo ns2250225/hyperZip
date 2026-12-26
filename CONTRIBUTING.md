@@ -35,7 +35,7 @@ cargo test --workspace
 # 3. Launch the desktop GUI in development mode
 cargo run -p hyperzip-gui --bin hyperzip
 
-# 4. Build every release artifact (hyperzip.exe / hzip.exe / hyperzip_shell.dll)
+# 4. Build every release artifact (hyperzip.exe / hzip.exe / hyperzip_shell.dll / hyperzip-sfx-stub.exe)
 cargo build --release --workspace
 
 # 5. Run Criterion micro-benchmarks
@@ -55,22 +55,26 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run fuzz_parsers --manifest-path fuzz/Cargo.toml
 ```
 
+`fuzz_parsers` also exercises the LZFSE, DMG, VHD/VHDX virtual-disk, diskfs, and Inno crypto/slice parsers through `crates/hyperzip-core/src/formats/fuzz_api.rs`.
+
 ---
 
 ## 3. Code Organization & Design Rules
 
 - **Layer boundaries**:
-  - `crates/hyperzip-win`: Windows native API wrappers only (SIMD / P-E core scheduling, DPAPI, NTFS preallocation, `ITaskbarList3`, `CF_HDROP` clipboard, virtual drag-out, DWM accent color, MotW, AMSI/Defender, Windows Hello, shell registration and batch coalescing).
-  - `crates/hyperzip-core`: compression/extraction engine, format backends, security shield, fault recovery, hashing, password strength checks, encoding detection, and shared config. No GUI dependency is allowed here.
+  - `crates/hyperzip-win`: Windows native API wrappers only (SIMD / P-E core scheduling, DPAPI, NTFS preallocation, `ITaskbarList3`, `CF_HDROP` clipboard, virtual drag-out, Explorer OLE drop target, DWM accent color, MotW, AMSI/Defender, Windows Hello, shell registration — 12 built-in verbs plus the DropHandler — and batch coalescing, dynamic loading of WinFsp read-only mounts).
+  - `crates/hyperzip-core`: compression/extraction engine, format backends (including DMG/VHD/VHDX virtual disks with FAT/exFAT/NTFS filesystem browsing, MSI/Inno support), security shield, fault recovery, hashing and unified signatures (Ed25519 / ECDSA P-256 / SM2+SM3), smart pre-compression analysis (BLAKE3 dedup and rule suggestions), WinFsp mount backends, SFX packaging with PE rewriting/Authenticode signing, auto-updater and `update-manifest` signing/verification, password strength checks, encoding detection, and shared config. No GUI dependency is allowed here.
   - `crates/hyperzip-shell`: the Windows 11 `IExplorerCommand` COM DLL — keep it lightweight.
-  - `crates/hyperzip-cli`: the `hzip.exe` command-line tool.
-  - `crates/hyperzip-gui`: the `hyperzip.exe` desktop app. Logic lives in `src/app/` (`mod.rs`, `state.rs`, `launch.rs`, `lifecycle.rs`, `appearance.rs`, `clipboard.rs`, `vault.rs`, `queue.rs`, `helpers.rs`, `worker.rs` + `worker/`) and `src/filter.rs`; all UI and styling code is centralized in `src/ui/` (`mod.rs`, `main_window.rs` + `main_window/`, `toolbar.rs`, `panels.rs`, `adv_search.rs`, `batch_convert.rs`, `browser_actions.rs`, `dialogs.rs` + `dialogs/`, `queue_panel.rs`, `quick_task.rs`, `table.rs`, `preview.rs` + `preview/`, `fonts.rs`, `i18n.rs` + `i18n/`, `theme.rs` + `theme/`).
+  - `crates/hyperzip-sfx-stub`: minimal Win32 GUI launcher stub that reads the trailing manifest and delegates extraction to `hyperzip-core` (built-in zh/en/ja UI and `--silent` mode).
+  - `crates/hyperzip-cli`: the `hzip.exe` command-line tool (including `sfx`, `mount`/`unmount`/`mounts`, and `update-manifest`).
+  - `crates/hyperzip-gui`: the `hyperzip.exe` desktop app. Logic lives in `src/app/` (`mod.rs`, `state.rs`, `launch.rs`, `lifecycle.rs`, `appearance.rs`, `clipboard.rs`, `vault.rs`, `queue.rs`, `helpers.rs`, `worker.rs` + `worker/` (`drop.rs`, `edit.rs`, `external_app.rs`), `tabs.rs`, `nested.rs`, `thumbnails.rs`, `update.rs`, `single_instance.rs`, `window_activation.rs`, `hash_history.rs`) and `src/filter.rs`; all UI and styling code is centralized in `src/ui/` (`mod.rs`, `main_window.rs` + `main_window/` (`tab_bar.rs`, `shortcuts.rs`), `toolbar.rs`, `panels.rs`, `adv_search.rs`, `batch_convert.rs`, `browser_actions.rs`, `grid.rs`, `editor.rs`, `dialogs.rs` + `dialogs/` (`mount.rs`), `settings` (`update.rs`), `queue_panel.rs`, `quick_task.rs`, `table.rs`, `preview.rs` + `preview/`, `fonts.rs`, `i18n.rs` + `i18n/`, `theme.rs` + `theme/`).
 - **Metadata inheritance**: the root `Cargo.toml` `[workspace.package]` defines the shared `version`, `edition`, `authors`, `license`, and `description`. New crates should inherit them via `*.workspace = true`.
 - **Security rules**:
   - Every extraction path must pass through `hyperzip_core::security::sanitize_archive_path`, which blocks Zip Slip, absolute paths, drive prefixes, NTFS ADS, and Windows reserved device names.
   - Streaming extraction must be wired into `ZipBombGuard` for live ratio/size cut-offs.
   - Sensitive material (for example the password vault) must go through Windows DPAPI and be wiped with `zeroize`.
   - MotW (`:Zone.Identifier`) inheritance and hard blocking of RTLO/bidi names (`block_rtlo_names = true`) are enabled by default.
+  - Auto-update trusts only the pinned compile-time public keys or the public keys configured in settings; unsigned or badly signed manifests/assets are rejected. Optional SFX Authenticode signing is an extra trust layer and does not affect locating the trailing manifest.
 - **No console flash**: `hyperzip-gui` uses `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`; shell actions must never spawn a visible `cmd`/`powershell` window.
 
 ---
@@ -93,9 +97,9 @@ The repository has three workflows: [.github/workflows/ci.yml](.github/workflows
 - **CI (`ci.yml`)**: on pushes and pull requests to `main`, runs `cargo fmt --all -- --check`, `cargo check --workspace --tests`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on `windows-latest`.
 - **Release (`release.yml`)**: triggered by pushing a `v*` tag or manually via `workflow_dispatch` with an optional `tag` input.
   - **`verify` job**: runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-  - **`build` job**: on `windows-latest`, runs `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell` (fat-LTO + static CRT via `.cargo/config.toml`) to compile `hyperzip-gui`, `hyperzip-cli`, and `hyperzip-shell`, packages `HyperZip-win-x64.zip` (`HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `portable.flag`), and uploads it as the `hyperzip` artifact.
+  - **`build` job**: on `windows-latest`, runs `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell -p hyperzip-sfx-stub` (fat-LTO + static CRT via `.cargo/config.toml`) with optional update public keys injected via environment variables (`HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`); runs the built `hzip.exe update-manifest` to generate and sign `dist\update.json` for `dist\HyperZip-win-x64.zip` (requires at least one of `HYPERZIP_UPDATE_ED25519_SK` / `HYPERZIP_UPDATE_SM2_SK`, optional `HYPERZIP_UPDATE_SM2_DIST_ID`; a failed signing step aborts the build); packages `HyperZip-win-x64.zip` (`HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `hyperzip-sfx-stub.exe`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `portable.flag`); and uploads the zip plus `update.json` as the `hyperzip` artifact.
   - **`release` job**: runs only for tag pushes or a non-empty `tag` input; extracts the matching version section from `CHANGELOG.md` (falling back to the last commit message) and publishes `dist/*` as GitHub Release assets.
-- **Fuzz (`fuzz.yml`)**: runs weekly (Mondays 03:00 UTC) or via `workflow_dispatch` to execute `cargo fuzz run fuzz_parsers`.
+- **Fuzz (`fuzz.yml`)**: runs weekly (Mondays 03:00 UTC) or via `workflow_dispatch` to execute `cargo fuzz run fuzz_parsers` (which also covers the DMG/LZFSE, virtual-disk, diskfs, and Inno parsers).
 - Full build, packaging, and release steps: [Build & Release](docs/en-us/developer-guide/building-and-release.md).
 
 ---

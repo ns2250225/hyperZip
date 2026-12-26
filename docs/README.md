@@ -6,13 +6,13 @@ Documentation is available in two languages, each split into a **user guide** an
 ## English
 
 - [English documentation index](./en-us/README.md)
-  - [`en-us/user-guide/`](./en-us/user-guide/) — formats, security & privacy, CLI reference, themes
+  - [`en-us/user-guide/`](./en-us/user-guide/) — formats, security & privacy, CLI reference, benchmarks, themes
   - [`en-us/developer-guide/`](./en-us/developer-guide/) — architecture, build & release, UI translation
 
 ## 简体中文
 
 - [简体中文文档索引](./zh-cn/README.md)
-  - [`zh-cn/user-guide/`](./zh-cn/user-guide/) — 格式支持、安全与隐私、命令行手册、主题系统
+  - [`zh-cn/user-guide/`](./zh-cn/user-guide/) — 格式支持、安全与隐私、命令行手册、性能实测、主题系统
   - [`zh-cn/developer-guide/`](./zh-cn/developer-guide/) — 系统架构、构建与发布、界面翻译
 
 ## Directory Layout / 目录结构

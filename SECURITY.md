@@ -16,7 +16,7 @@ HyperZip ships as a portable Windows binary. Security fixes are provided for the
 **Do not open a public issue for a security problem.** Report it privately through GitHub's private vulnerability reporting:
 
 1. Go to <https://github.com/ns2250225/hyperZip/security/advisories/new>.
-2. Describe the issue, the affected component (GUI / `hzip` CLI / shell extension / a specific format parser), and the HyperZip version.
+2. Describe the issue, the affected component (GUI / `hzip` CLI / shell extension / SFX stub / auto-updater / a specific format parser), and the HyperZip version.
 3. Attach a proof of concept if you have one — a minimal archive sample is usually enough for parser and extraction issues.
 
 If you cannot use GitHub Security Advisories, open a public issue that contains **no exploit details** and ask the maintainers for a private channel.
@@ -34,10 +34,13 @@ In scope:
 
 - Archive extraction path handling: Zip Slip, absolute paths, drive prefixes, NTFS ADS, symlink escapes, Windows reserved device names
 - Bomb / resource-exhaustion guards (`ZipBombGuard`, entry and size limits)
-- Parser memory safety and panics in any supported format backend
+- Parser memory safety and panics in any supported format backend (including DMG/VHD/VHDX virtual disks, FAT/exFAT/NTFS filesystem browsing, Inno crypto/slices, and MSI patches/transforms)
 - Filename spoofing defenses (RTLO / bidi override, double extensions)
 - Password vault handling (DPAPI usage, in-memory wiping) and privacy-mode packing
 - Windows Hello gating, Defender / AMSI integration, Mark of the Web propagation
+- Auto-update: Ed25519/SM2 signature verification of manifests and assets, pinned-public-key enforcement, rejection of unsigned updates, download size/SHA-256 checks, and the in-place replacement flow
+- SFX packages: trailing manifest location and validation, PE icon/version/checksum rewriting, and the optional Authenticode signing flow
+- WinFsp read-only mounts: path handling, read-only guarantees, and bounds of the in-memory extraction cache (entry size/count limits)
 
 Out of scope:
 

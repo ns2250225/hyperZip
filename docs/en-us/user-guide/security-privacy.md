@@ -1,6 +1,6 @@
 # Security & Privacy
 
-Overview of **HyperZip** security and privacy features: download provenance, spoofed filename detection, privacy packing, Windows Hello vault gating, and password generation.
+Overview of **HyperZip** security and privacy features: download provenance, spoofed filename detection, encryption-strength detection, privacy packing, Windows Hello vault gating, password generation, auto-update and file-signature verification, and temp copies for in-archive editing.
 
 ---
 
@@ -40,6 +40,14 @@ HyperZip loads Windows anti-malware capabilities dynamically at runtime (`LoadLi
   - Loads `amsi.dll` dynamically; the module handle, exported function table, and `AmsiInitialize` context are initialized once per process and cached, opening/closing only an independent session per scan and calling `AmsiScanBuffer` — avoiding repeated DLL load and context init overhead per file.
   - Scans extracted file buffers up to 16 MiB. On detection the extracted file is deleted immediately and a `ThreatDetected` error is returned.
 
+### 1.4 Archive Encryption-Strength Detection (Weak-Encryption Warning)
+
+When opening an encrypted archive, the GUI shows an encryption badge (e.g. `AES-256`); if the archive only uses legacy ZipCrypto, `ArchiveEncryption::is_weak()` flags it as weak and the UI warns that ZipCrypto is vulnerable to known-plaintext attacks — repack with AES-256 (`.zip` AES-256 or `.7z` AES-256 + header encryption) instead.
+
+### 1.5 SFX Composition Confirmation & Authenticode Signing
+
+Before `hzip sfx` or the GUI creates a self-extracting package, it summarizes the composition (documents / images / media / archives / executables-scripts) and warns about executables, scripts (`.exe` / `.ps1` / `.bat` ...), double extensions, or RTLO spoofing, asking for confirmation. The extracting stub shows the same composition tags and pops a confirmation dialog for high-risk contents. Generated `.exe` files are unsigned by default and may trigger SmartScreen; optionally Authenticode-sign them with a PFX certificate or local-store certificate (`--sign-cert` / `--sign-thumbprint`) via `signtool.exe` with an optional timestamp.
+
 ---
 
 ## 2. Privacy Protection
@@ -64,6 +72,15 @@ The built-in previewer decrypts and reads entry content in memory through `Hyper
 
 When **Delete source files after completion** is checked (`delete_sources_after_compress` / `--delete-sources`), source files and folders are plainly deleted after a successful pack — no multi-pass overwrite, and no recycle-bin recovery. Use with care.
 
+### 2.4 In-Archive Editing, External-App Round-Trips & Temp Copies
+
+When you double-click a text/config entry to edit and write it back inside an archive (built-in or external editor), or edit an Office/ODF/CSV/TSV entry in the system default app and re-compress it into the archive:
+
+- Entry content is first decrypted/decompressed to a temporary file for the editor; changes are detected on save and written back into the archive (ZIP / 7z / TAR family rebuild the archive and atomically replace it).
+- **Read-only archives** (e.g. an archive inside an archive opened via nested browsing, or read-only formats) are preview-only and cannot be written back.
+- The built-in editor is read-only for entries **> 4 MiB**; external-app round-trips are capped at **256 MiB**.
+- Closing with unwritten changes asks for confirmation so edits are not lost accidentally; temp files are cleaned up after write-back/close.
+
 ---
 
 ## 3. Password Vault & Strong Password Generator
@@ -86,7 +103,33 @@ On top of local DPAPI binding, **`require_windows_hello_for_vault`** adds a seco
 
 ---
 
-## 4. Related `hyperzip.json` Fields
+## 4. Auto-Update, File Signatures & Read-Only Mount Security
+
+### 4.1 Auto-Update Manifest & Signature Verification
+
+- **Default manifest URL**: `https://github.com/ns2250225/hyperZip/releases/latest/download/update.json`; override with the `update_manifest_url` setting.
+- **Manifest shape**: `{ "payload": "<text>", "signature": { "ed25519": "<hex>", "sm2": "<hex>" } }` — Ed25519 and/or SM2 signatures over the **exact payload bytes**; `payload` carries `version`, `channel`, `notes`, `published_at`, and `assets[]` (`name`, `kind`, `url`, `size`, `sha256`, `ed25519`, `sm2`).
+- **Trusted keys**: compile-time pinned public keys (fixed at build time via `HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`) plus config keys `update_ed25519_pubkey` / `update_sm2_pubkey`. **If no trusted key verifies the manifest signature, the update is rejected** — there is no "allow unsigned updates" fallback.
+- **Asset verification**: downloads use WinHTTP (the default manifest and release assets are HTTPS; integrity ultimately relies on signatures, not transport), then verify size, SHA-256, and the asset's own detached Ed25519 / SM2 signature before installing.
+- **Install behavior**: the portable build replaces the current `HyperZip.exe` via rename-aside in the same folder (stale old files are cleaned up on next launch); `msi` assets run `msiexec`. `auto_update_install` defaults to off (updates ask for confirmation), and when enabled it downloads, verifies, and replaces automatically; `update_channel` switches between `stable` / `beta`.
+- **Limits**: manifest ≤ 4 MiB, download ≤ 2 GiB, 30 s per-request timeout.
+
+### 4.2 Local File Signatures & Hashing
+
+- **Unified signature formats**: Ed25519 + SHA-256 (default `.ed25519.sig`), ECDSA P-256 + SHA-256 (`.p256.sig`), and SM2 + SM3 (`.sm2`); keypair generation, signing, and verification share one API (`generate_keypair` / `sign_file` / `verify_file`), signature files are JSON envelopes, and the GUI Hash dialog auto-detects the type.
+- **SM3 acceleration**: SM3 has an AVX2 path that produces identical output to standard SM3.
+- **Secret-key handling**: CLI `hzip sm2` accepts `--key-file`, `HYPERZIP_SM2_SECRET_KEY`, or `--secret-key-stdin` so the key never appears in shell history; the GUI can generate new keypairs.
+- **Hash history**: the GUI's hash history is stored locally in `hash_history.json` (up to 200 entries) with only file path, algorithm, result, and time — never uploaded.
+
+### 4.3 Read-Only Mount Security
+
+- Drives mounted through WinFsp are strictly read-only with no write/delete callbacks; compressed or encrypted entries are decompressed into a bounded in-process memory cache (256 MiB cap).
+- The cross-process mount registry `%LOCALAPPDATA%\HyperZip\mounts` stores only drive, archive path, stop-event name, label, and process PID — **never passwords**.
+- Mounting relies on the system-installed WinFsp 2.x (`winfsp-x64.dll` loaded dynamically) and never silently falls back to a writable mode when it is missing.
+
+---
+
+## 5. Related `hyperzip.json` Fields
 
 | Field | Struct | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -108,7 +151,20 @@ On top of local DPAPI binding, **`require_windows_hello_for_vault`** adds a seco
 | `security.trusted_archives` | `SecurityPolicy` | `[]` | Explicitly trusted archive paths (skip the high-risk confirmation prompt in-session) |
 | `require_windows_hello_for_vault` | `HyperConfig` | `false` | Require Windows Hello for vault access |
 | `auto_try_vault` | `HyperConfig` | `true` | Auto-try DPAPI vault on encrypted archives (when Hello protection is enabled, only after unlock) |
-| `delete_archive_after_extract` | `HyperConfig` | `false` | Automatically delete the source archive after extraction |
+| `delete_archive_after_extract` | `HyperConfig` | `false` | Automatically delete the source archive and all related volumes after extraction |
+| `auto_health_check` | `HyperConfig` | `true` | Run the background integrity health check automatically when an archive is opened |
+| `auto_health_check_large_files` | `HyperConfig` | `false` | Also verify entries > 32 MB during the automatic health check (skipped by default to keep large archives opening fast; a manual re-check always verifies every entry) |
+| `record_recent_archives` | `HyperConfig` | `true` | Add opened archives to the recent list (up to 15 entries) |
+| `auto_update_check` | `HyperConfig` | `true` | Check for updates at startup (signed manifest only) |
+| `auto_update_install` | `HyperConfig` | `false` | Automatically download, verify, and replace in place when an update is found (default asks for confirmation) |
+| `update_channel` | `HyperConfig` | `"stable"` | Update channel (`"stable"` / `"beta"`) |
+| `update_manifest_url` | `HyperConfig` | GitHub latest `update.json` | Custom update manifest URL (empty = built-in default) |
+| `update_ed25519_pubkey` | `HyperConfig` | `""` | Extra trusted Ed25519 update public key(s) (hex) |
+| `update_sm2_pubkey` | `HyperConfig` | `""` | Extra trusted SM2 update public key(s) (SEC1 hex) |
+| `edit_open_mode` | `HyperConfig` | `"builtin"` | Editor for double-clicking text/config entries: `"builtin"` (built-in editor) or `"external"` (external editor with automatic write-back) |
+| `external_editor_command` | `HyperConfig` | `""` | External editor command line; empty = system default app, `{file}` is replaced by the temp path (otherwise the path is appended as the last argument) |
+| `default_archive_exts` | `HyperConfig` | `[]` | Archive extensions the user assigned to HyperZip as default handler (e.g. `".zip"`), re-applied on GUI start |
+| `compress_rules` | `HyperConfig` | `[]` | Last mixed compression strategy rules used in the GUI compress dialog |
 | `ui_scale` | `HyperConfig` | `1.0` | UI scale (`0.75`–`1.75`) |
 | `color_mode` | `HyperConfig` | `"auto"` | Appearance mode (`"auto"` / `"light"` / `"dark"`) |
 | `language` | `HyperConfig` | `zh-cn` | Active UI language (`zh-cn` / `en-us` / `ja-jp`, built in; no external locale-pack imports) |

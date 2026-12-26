@@ -35,7 +35,7 @@ cargo test --workspace
 # 3. 开发模式启动桌面端原生 GUI
 cargo run -p hyperzip-gui --bin hyperzip
 
-# 4. 编译全部 Release 产物（hyperzip.exe / hzip.exe / hyperzip_shell.dll）
+# 4. 编译全部 Release 产物（hyperzip.exe / hzip.exe / hyperzip_shell.dll / hyperzip-sfx-stub.exe）
 cargo build --release --workspace
 
 # 5. 运行 Criterion 微基准测试
@@ -55,22 +55,26 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run fuzz_parsers --manifest-path fuzz/Cargo.toml
 ```
 
+`fuzz_parsers` 会经 `crates/hyperzip-core/src/formats/fuzz_api.rs` 同时探测 LZFSE、DMG、VHD/VHDX 虚拟盘、diskfs 与 Inno 加密/分片等解析器。
+
 ---
 
 ## 3. 代码组织与设计约定
 
 - **分层边界**：
-  - `crates/hyperzip-win`：仅放 Windows 原生 API 封装（SIMD/大小核调度、DPAPI、NTFS 预分配、`ITaskbarList3`、剪贴板 `CF_HDROP`、虚拟拖拽、DWM 强调色、MotW、AMSI/Defender、Windows Hello、Shell 注册与批处理合并）。
-  - `crates/hyperzip-core`：核心压缩/解压引擎、格式后端、安全盾、容错恢复、哈希、强密码/弱口令检测、编码探测与共享配置，不得引入任何 GUI 依赖。
+  - `crates/hyperzip-win`：仅放 Windows 原生 API 封装（SIMD/大小核调度、DPAPI、NTFS 预分配、`ITaskbarList3`、剪贴板 `CF_HDROP`、虚拟拖拽、资源管理器 OLE 拖放目标、DWM 强调色、MotW、AMSI/Defender、Windows Hello、Shell 注册（含 12 个内置动词与 DropHandler）与批处理合并、WinFsp 只读挂载动态加载）。
+  - `crates/hyperzip-core`：核心压缩/解压引擎、格式后端（含 DMG/VHD/VHDX 虚拟盘与 FAT/exFAT/NTFS 文件系统浏览、MSI/Inno 深度处理）、安全盾、容错恢复、哈希与统一签名（Ed25519 / ECDSA P-256 / SM2+SM3）、压缩前智能分析（BLAKE3 去重与规则建议）、WinFsp 挂载后端、SFX 自解压封装与 PE 重写/Authenticode 签名、自动更新与 `update-manifest` 清单签名/校验、强密码/弱口令检测、编码探测与共享配置，不得引入任何 GUI 依赖。
   - `crates/hyperzip-shell`：Windows 11 `IExplorerCommand` COM DLL，保持轻量。
-  - `crates/hyperzip-cli`：`hzip.exe` 命令行工具。
-  - `crates/hyperzip-gui`：桌面端 `hyperzip.exe`，逻辑代码位于 `src/app/`（`mod.rs`、`state.rs`、`launch.rs`、`lifecycle.rs`、`appearance.rs`、`clipboard.rs`、`vault.rs`、`queue.rs`、`helpers.rs`、`worker.rs` + `worker/`）与 `src/filter.rs`，全部界面与样式代码集中位于 `src/ui/`（`mod.rs`、`main_window.rs` + `main_window/`、`toolbar.rs`、`panels.rs`、`adv_search.rs`、`batch_convert.rs`、`browser_actions.rs`、`dialogs.rs` + `dialogs/`、`queue_panel.rs`、`quick_task.rs`、`table.rs`、`preview.rs` + `preview/`、`fonts.rs`、`i18n.rs` + `i18n/`、`theme.rs` + `theme/`）。
+  - `crates/hyperzip-sfx-stub`：最小 Win32 GUI 启动器 stub，读取尾部清单后调用 `hyperzip-core` 解压（内置中/英/日界面与 `--silent` 静默模式）。
+  - `crates/hyperzip-cli`：`hzip.exe` 命令行工具（含 `sfx`、`mount`/`unmount`/`mounts`、`update-manifest` 等子命令）。
+  - `crates/hyperzip-gui`：桌面端 `hyperzip.exe`，逻辑代码位于 `src/app/`（`mod.rs`、`state.rs`、`launch.rs`、`lifecycle.rs`、`appearance.rs`、`clipboard.rs`、`vault.rs`、`queue.rs`、`helpers.rs`、`worker.rs` + `worker/`（含 `drop.rs`、`edit.rs`、`external_app.rs`）、`tabs.rs`、`nested.rs`、`thumbnails.rs`、`update.rs`、`single_instance.rs`、`window_activation.rs`、`hash_history.rs`）与 `src/filter.rs`，全部界面与样式代码集中位于 `src/ui/`（`mod.rs`、`main_window.rs` + `main_window/`（含 `tab_bar.rs`、`shortcuts.rs`）、`toolbar.rs`、`panels.rs`、`adv_search.rs`、`batch_convert.rs`、`browser_actions.rs`、`grid.rs`、`editor.rs`、`dialogs.rs` + `dialogs/`（含 `mount.rs`）、`settings`（含 `update.rs`）、`queue_panel.rs`、`quick_task.rs`、`table.rs`、`preview.rs` + `preview/`、`fonts.rs`、`i18n.rs` + `i18n/`、`theme.rs` + `theme/`）。
 - **元数据继承**：根 `Cargo.toml` 的 `[workspace.package]` 定义了统一的 `version`、`edition`、`authors`、`license`、`description`，新增 crate 请优先通过 `*.workspace = true` 继承。
 - **安全约定**：
   - 所有解压路径必须经过 `hyperzip_core::security::sanitize_archive_path` 校验，拦截 Zip Slip、绝对路径、盘符前缀、NTFS ADS 与 Windows 保留设备名。
   - 流式解压应接入 `ZipBombGuard` 实时计数熔断。
   - 涉及敏感信息（如密码本）必须走 Windows DPAPI，并使用 `zeroize` 清理内存。
   - 解压默认开启 MotW (`:Zone.Identifier`) 继承与 RTLO 双向反转字符硬拦截（`block_rtlo_names = true`）。
+  - 自动更新只信任编译期内置或配置中指定的公钥，未签名或验签失败的清单/资产一律拒绝；SFX 可选 Authenticode 签名仅作附加信任层，不影响尾部清单定位。
 - **无控制台黑框**：`hyperzip-gui` 使用 `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`，右键菜单与 Shell 动作不得弹出 cmd/powershell 黑框。
 
 ---
@@ -93,9 +97,9 @@ cargo +nightly fuzz run fuzz_parsers --manifest-path fuzz/Cargo.toml
 - **CI（`ci.yml`）**：推送到 `main` 或发起 Pull Request 时，在 `windows-latest` 上运行 `cargo fmt --all -- --check`、`cargo check --workspace --tests`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
 - **Release（`release.yml`）**：推送 `v*` 标签，或手动运行（`workflow_dispatch`）并可选填写 `tag` 输入时触发。
   - **`verify` 任务**：运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
-  - **`build` 任务**：在 `windows-latest` 上运行 `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell`（fat-LTO + `.cargo/config.toml` 静态 CRT）编译 `hyperzip-gui`、`hyperzip-cli`、`hyperzip-shell`，打包 `HyperZip-win-x64.zip`（含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`portable.flag`）并上传为制品 `hyperzip`。
+  - **`build` 任务**：在 `windows-latest` 上运行 `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell -p hyperzip-sfx-stub`（fat-LTO + `.cargo/config.toml` 静态 CRT），并通过环境变量注入可选的更新公钥 `HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`；调用构建出的 `hzip.exe update-manifest` 为 `dist\HyperZip-win-x64.zip` 生成并签名 `dist\update.json`（需 `HYPERZIP_UPDATE_ED25519_SK` / `HYPERZIP_UPDATE_SM2_SK` 至少一个，可选 `HYPERZIP_UPDATE_SM2_DIST_ID`，签名步骤失败即中止）；打包 `HyperZip-win-x64.zip`（含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`hyperzip-sfx-stub.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`portable.flag`）并把 zip 与 `update.json` 一并上传为制品 `hyperzip`。
   - **`release` 任务**：仅在标签推送或填写 `tag` 时执行，优先从 `CHANGELOG.md` 提取对应版本章节作为正文（未找到时回退到最后一条提交信息），把 `dist/*` 作为附件发布 GitHub Release。
-- **Fuzz（`fuzz.yml`）**：每周一 03:00 UTC 定时或手动触发，运行 `cargo fuzz run fuzz_parsers`。
+- **Fuzz（`fuzz.yml`）**：每周一 03:00 UTC 定时或手动触发，运行 `cargo fuzz run fuzz_parsers`（同时覆盖 DMG/LZFSE、虚拟盘、diskfs 与 Inno 解析器）。
 - 完整的构建、打包与发版步骤见 [构建与发布指南](docs/zh-cn/developer-guide/building-and-release.md)。
 
 ---

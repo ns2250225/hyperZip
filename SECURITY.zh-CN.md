@@ -16,7 +16,7 @@ HyperZip 以 Windows 便携二进制形式分发，安全修复只覆盖最新�
 **请勿为安全问题提交公开 Issue。** 请通过 GitHub 私密漏洞报告渠道提交：
 
 1. 打开 <https://github.com/ns2250225/hyperZip/security/advisories/new>。
-2. 说明问题、受影响的组件（桌面端 / `hzip` 命令行 / Shell 扩展 / 具体格式解析器）以及 HyperZip 版本。
+2. 说明问题、受影响的组件（桌面端 / `hzip` 命令行 / Shell 扩展 / SFX stub / 自动更新 / 具体格式解析器）以及 HyperZip 版本。
 3. 如有 PoC 请一并附上 —— 解析与解压类问题通常只需一个最小归档样本。
 
 如果无法使用 GitHub Security Advisories，请提交一个**不含利用细节**的公开 Issue，向维护者索取私密沟通渠道。
@@ -34,10 +34,13 @@ HyperZip 以 Windows 便携二进制形式分发，安全修复只覆盖最新�
 
 - 解压路径处理：Zip Slip、绝对路径、盘符前缀、NTFS ADS、符号链接逃逸、Windows 保留设备名
 - 解压炸弹与资源耗尽防护（`ZipBombGuard`、条目数与体积上限）
-- 任一格式后端的解析内存安全与 panic
+- 任一格式后端的解析内存安全与 panic（含 DMG/VHD/VHDX 虚拟盘、FAT/exFAT/NTFS 文件系统浏览、Inno 加密/分片、MSI 补丁与转换）
 - 文件名欺骗防御（RTLO / 双向反转字符、双重扩展名）
 - 密码本处理（DPAPI 调用、内存擦除）与隐私模式打包
 - Windows Hello 门禁、Defender / AMSI 集成、MotW 继承
+- 自动更新：清单与资产的 Ed25519/SM2 签名验证、固定公钥约束、拒绝未签名更新、下载大小/SHA-256 校验与就地替换流程
+- SFX 自解压包：尾部清单定位与校验、PE 图标/版本/校验和重写、可选 Authenticode 签名流程
+- WinFsp 只读挂载：路径处理、只读保证与解压到内存缓存的边界（条目大小/数量限制）
 
 不在范围内：
 

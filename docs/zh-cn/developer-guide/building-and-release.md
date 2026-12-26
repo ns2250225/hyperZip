@@ -39,6 +39,7 @@ Release 产物位于 `target\release\`：
 | `hyperzip.exe` | `hyperzip-gui` | `WINDOWS_GUI` 子系统，不会弹出控制台黑框 |
 | `hzip.exe` | `hyperzip-cli` | 命令行工具，支持 NDJSON 结构化进度 |
 | `hyperzip_shell.dll` | `hyperzip-shell` | Win11 `IExplorerCommand` COM DLL |
+| `hyperzip-sfx-stub.exe` | `hyperzip-sfx-stub` | 自解压启动器 stub，供 `hzip sfx` / GUI 生成 `.exe` 自解压包时嵌入 |
 
 编译配置定义在根 [Cargo.toml](../../../Cargo.toml)：`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`、`panic = "abort"`。桌面端（`hyperzip-gui`）与命令行（`hyperzip-cli`）均以 `mimalloc` 作为全局内存分配器。
 
@@ -46,10 +47,32 @@ Release 产物位于 `target\release\`：
 
 ## 3. 本地打包便携版
 
-CI 只产出一个分发物：便携 zip。本地可用以下命令先构建三个 Release 目标：
+### 一键打包脚本（推荐）
+
+仓库提供了与 `.github/workflows/release.yml` 步骤一致的本地打包脚本 [`scripts/package-local.ps1`](../../../scripts/package-local.ps1)：
+
+```powershell
+# 一键构建并打包 win-x64 便携版
+.\scripts\package-local.ps1
+
+# 与 CI 一样先运行 fmt / clippy / test，再打包
+.\scripts\package-local.ps1 -Verify
+
+# 额外打包 win-arm64（需提前安装 aarch64-pc-windows-msvc target）
+.\scripts\package-local.ps1 -Arm64
+```
+
+脚本会生成 `dist\portable\` 与 `dist\HyperZip-win-x64.zip`（如加 `-Arm64` 则额外生成 `dist\portable-arm64\` 与 `dist\HyperZip-win-arm64.zip`）。
+
+> **注意**：启动主程序请双击 `dist\portable\HyperZip.exe`。不要直接双击 `hyperzip-sfx-stub.exe` —— 它只是自解压归档（SFX）的空模板，直接运行会提示 `This executable is not a HyperZip SFX archive (missing manifest trailer).`。
+
+### 手动打包步骤
+
+如需手动分步执行，先构建 GUI、CLI 与 Shell DLL，再**单独**构建 `hyperzip-sfx-stub`（避免与 GUI/CLI 一起编译时触发 Cargo feature 合并而导致 stub 体积膨胀）：
 
 ```powershell
 cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+cargo build --release -p hyperzip-sfx-stub
 ```
 
 然后组装并打包便携目录：
@@ -59,6 +82,7 @@ New-Item -ItemType Directory -Force dist\portable | Out-Null
 Copy-Item target\release\hyperzip.exe dist\portable\HyperZip.exe
 Copy-Item target\release\hzip.exe dist\portable\hzip.exe
 Copy-Item target\release\hyperzip_shell.dll dist\portable\hyperzip_shell.dll
+Copy-Item target\release\hyperzip-sfx-stub.exe dist\portable\hyperzip-sfx-stub.exe
 Copy-Item LICENSE dist\portable\LICENSE
 Copy-Item THIRD_PARTY_NOTICES.md dist\portable\THIRD_PARTY_NOTICES.md
 New-Item -ItemType File -Force dist\portable\portable.flag | Out-Null
@@ -66,6 +90,8 @@ Compress-Archive -Path dist\portable\* -DestinationPath dist\HyperZip-win-x64.zi
 ```
 
 空的 `portable.flag` 会让压缩包进入绿色便携模式：配置与 DPAPI 密码本写在可执行文件同目录，而不是 `%APPDATA%`。
+
+`hzip sfx` 与 GUI 生成自解压包时按以下顺序查找 stub：`--stub <path>` 显式路径 → `HYPERZIP_SFX_STUB` 环境变量 → 运行中可执行文件的同目录（`hyperzip-sfx-stub.exe`）。找不到时会报错并提示先 `cargo build -p hyperzip-sfx-stub`。
 
 如果只需要单个自包含的 GUI 可执行文件：
 
@@ -92,7 +118,7 @@ Copy-Item -Force target\release\hyperzip.exe dist\HyperZip.exe
 
 - **CI**（`.github/workflows/ci.yml`）：推送到 `main` 或发起 Pull Request 时，在 `windows-latest` 上运行 `cargo fmt --all -- --check`、`cargo check --workspace --tests`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
 - **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签或手动触发时，先执行同样的格式、Clippy 与测试门禁（`verify` 任务），通过后才构建便携包并按需发布 GitHub Release。
-- **Fuzz**（`.github/workflows/fuzz.yml`）：每周一 03:00 UTC 定时或手动触发，使用 nightly Rust 与 `cargo-fuzz` 运行 `fuzz_parsers`。
+- **Fuzz**（`.github/workflows/fuzz.yml`）：每周一 03:00 UTC 定时或手动触发，使用 nightly Rust 与 `cargo-fuzz` 运行 `fuzz_parsers`（经 `formats/fuzz_api.rs` 同时探测 DMG/LZFSE、VHD/VHDX 虚拟盘、diskfs 与 Inno 加密/分片等新增解析器）。
 
 ### Release 触发方式
 
@@ -122,12 +148,33 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 1. `actions/checkout@v6` —— 检出打标签（或手动触发）对应的提交。
 2. `dtolnay/rust-toolchain@stable` —— 安装 stable MSVC 工具链。
 3. `Swatinem/rust-cache@v2`（缓存键 `portable`）—— 复用 `target/` 缓存加速构建。
-4. 构建三个 Release 目标（静态 CRT 参数来自 `.cargo/config.toml`）：
+4. 构建四个 Release 目标（静态 CRT 参数来自 `.cargo/config.toml`），并通过环境变量注入可选的更新公钥（为空表示不内置固定公钥）：
    ```powershell
-   cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+   cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell -p hyperzip-sfx-stub
    ```
-5. 组装 `dist\portable\`（`HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 与空文件 `portable.flag`），压缩为 `dist\HyperZip-win-x64.zip`。
-6. `actions/upload-artifact@v4` —— 以制品名 **`hyperzip`** 上传该 zip；`if-no-files-found: error` 保证构建异常时直接失败。
+   - `HYPERZIP_UPDATE_ED25519_PUBKEY` ← `secrets.HYPERZIP_UPDATE_ED25519_PUBKEY`
+   - `HYPERZIP_UPDATE_SM2_PUBKEY` ← `secrets.HYPERZIP_UPDATE_SM2_PUBKEY`
+5. 组装 `dist\portable\`（`HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`hyperzip-sfx-stub.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 与空文件 `portable.flag`），压缩为 `dist\HyperZip-win-x64.zip`。
+6. **Sign assets & generate update.json**：调用构建出的 `hzip.exe update-manifest` 生成并签名 `dist\update.json`：
+   - `--version` 取标签去掉前缀 `v`；`--notes` 取 `CHANGELOG.md` 中匹配的 `## [<版本>]` 章节（找不到则回退为 `HyperZip <TAG>`）；`--channel stable`
+   - `--base-url https://github.com/<repo>/releases/download/<TAG>`
+   - `--asset dist/HyperZip-win-x64.zip --asset-kind portable-zip`
+   - `--output dist\update.json`
+   - 环境变量：`HYPERZIP_UPDATE_ED25519_SK`、`HYPERZIP_UPDATE_SM2_SK`（至少提供一个签名私钥，否则命令失败）、`HYPERZIP_UPDATE_SM2_DIST_ID`（可选）
+   - 命令返回非零退出码时该步骤直接失败。
+7. `actions/upload-artifact@v4` —— 以制品名 **`hyperzip`** 上传 `dist/HyperZip-win-x64.zip` 与 `dist/update.json`；`if-no-files-found: error` 保证构建异常时直接失败。
+
+### 需要配置的 Secrets
+
+| Secret | 用于 | 是否必需 |
+| :--- | :--- | :--- |
+| `HYPERZIP_UPDATE_ED25519_PUBKEY` | 编译期内置 Ed25519 更新公钥（hex，32 字节） | 可选（不设则客户端不内置 Ed25519 固定公钥） |
+| `HYPERZIP_UPDATE_SM2_PUBKEY` | 编译期内置 SM2 更新公钥（SEC1 hex） | 可选 |
+| `HYPERZIP_UPDATE_ED25519_SK` | `hzip update-manifest` 清单/资产 Ed25519 签名私钥 | 与 SM2 私钥至少提供一个 |
+| `HYPERZIP_UPDATE_SM2_SK` | `hzip update-manifest` 清单/资产 SM2 签名私钥 | 与 Ed25519 私钥至少提供一个 |
+| `HYPERZIP_UPDATE_SM2_DIST_ID` | 可选 SM2 dist_id（默认 `1234567812345678`） | 可选 |
+
+> 生成的 `update.json` 会被发布为 Release 附件，客户端的默认清单地址 `https://github.com/ns2250225/hyperZip/releases/latest/download/update.json` 会直接读取它；公钥与私钥必须成对匹配，否则客户端会拒绝更新。未配置任何签名私钥时，该步骤会按设计失败（与自动更新的“拒绝未签名清单”策略一致）。
 
 ### `release` 任务 —— Publish GitHub Release
 
@@ -141,24 +188,26 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
    - `fail_on_unmatched_files: true` —— `dist/*` 为空时直接失败
    - 把 `dist/` 下所有文件作为 Release 附件上传
 
-认证使用 GitHub 临时令牌 `secrets.GITHUB_TOKEN`，无需额外配置任何 Secret。
+认证使用 GitHub 临时令牌 `secrets.GITHUB_TOKEN`，无需额外配置任何 Secret（更新清单签名密钥仅在 `build` 任务使用，见上表）。
 
 ### 流水线刻意不做的事
 
 - **不构建 / 不发布 MSI 与 Winget 包。** 相关模板需人工维护。
-- **不做多架构、代码签名或商店打包。** 产物仅为未签名的 `win-x64`。
+- **不做多架构或商店打包。** 产物仅为 `win-x64`。
+- **不对发布二进制本身做 Authenticode 代码签名。** `HyperZip-win-x64.zip` 与 `hzip.exe` 等保持未签名；完整性由 `update.json` 的 Ed25519/SM2 签名与资产 SHA-256/分离签名保证。Authenticode 仅在生成 SFX 时按需可选（`hzip sfx --sign-cert` / `--sign-thumbprint`）。
 
 ---
 
 ## 5. 发版步骤
 
 1. 修改根 [Cargo.toml](../../../Cargo.toml) 中的 `[workspace.package].version`，并用 `cargo check --workspace` 刷新 `Cargo.lock`。
-2. 更新 [CHANGELOG.md](../../../CHANGELOG.md)。
-3. 提交改动（`chore: release vX.Y.Z`）。
-4. 打标签并推送：
+2. 更新 [CHANGELOG.md](../../../CHANGELOG.md)（同时作为 Release 正文与 `update.json` 的 `notes` 来源）。
+3. 确认仓库 Secrets 中已配置更新签名密钥（`HYPERZIP_UPDATE_ED25519_SK` / `HYPERZIP_UPDATE_SM2_SK` 至少一个，以及对应的公钥 Secret；否则构建后的签名步骤会失败）。
+4. 提交改动（`chore: release vX.Y.Z`）。
+5. 打标签并推送：
    ```powershell
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
-5. 观察 **Release** 工作流。Release 正文由「标签提交信息 + GitHub 自动生成的提交列表」组成，建议把标签提交信息写成可读的变更摘要。
-6. 确认 Release 附件中的 `HyperZip-win-x64.zip`；如需对已有标签补发，可手动运行工作流并填写 `tag` 输入。
+6. 观察 **Release** 工作流。Release 正文由「标签提交信息 + GitHub 自动生成的提交列表」组成，建议把标签提交信息写成可读的变更摘要。
+7. 确认 Release 附件中的 `HyperZip-win-x64.zip` 与 `update.json`；如需对已有标签补发，可手动运行工作流并填写 `tag` 输入。

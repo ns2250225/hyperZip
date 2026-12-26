@@ -8,9 +8,9 @@
 
 | 文档 | 适用对象 | 内容说明 |
 | :--- | :--- | :--- |
-| [**支持格式与智能策略**](./user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Engine 策略、编码识别、分卷、容错恢复与后续计划 |
-| [**安全与隐私**](./user-guide/security-privacy.md) | 所有用户 / 安全敏感场景 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello 密码本与强密码生成 |
-| [**`hzip` 命令行参考手册**](./user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
+| [**支持格式与智能策略**](./user-guide/formats.md) | 所有用户 | 30 种格式说明（含 DMG/VHD/VHDX 文件系统浏览、Inno 加密与分片、MSI 特性/补丁）、Smart Engine 策略、智能建议、只读挂载、编码识别、分卷与容错恢复 |
+| [**安全与隐私**](./user-guide/security-privacy.md) | 所有用户 / 安全敏感场景 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、弱加密识别、隐私打包、Windows Hello 密码本、强密码生成、自动更新与文件签名校验、包内编辑临时副本 |
+| [**`hzip` 命令行参考手册**](./user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令（含 `sfx` / `mount` / `unmount` / `mounts` / `update-manifest`）、常用参数、哈希/恢复/密码本及脚本用法 |
 | [**性能对比实测**](./user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Bandizip 8.03、官方 zstd 1.5.7、pigz 2.8、WinRAR 7.30 在 `.zip`/`.7z`/`.tar.zst`/`.tar.gz` 上的实测对比 |
 | [**主题系统与外观指南**](./user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、背景染色与外观微调 |
 
@@ -20,8 +20,8 @@
 
 | 文档 | 适用对象 | 内容说明 |
 | :--- | :--- | :--- |
-| [**系统架构设计文档**](./developer-guide/architecture.md) | 开发者 / 贡献者 | 项目目录树、Workspace 分层、源码模块说明、无锁流水线、安全校验阈值与 Shell 合并原理 |
-| [**构建与发布指南**](./developer-guide/building-and-release.md) | 开发者 / 维护者 | 本地构建、便携包打包、MSI/Winget 模板与 GitHub Actions 发布流水线 |
+| [**系统架构设计文档**](./developer-guide/architecture.md) | 开发者 / 贡献者 | 项目目录树、Workspace 分层、源码模块说明、无锁流水线、安全校验阈值、WinFsp 只读挂载、SFX/自动更新签名链与 Shell 合并原理 |
+| [**构建与发布指南**](./developer-guide/building-and-release.md) | 开发者 / 维护者 | 本地构建、便携包打包（含 SFX stub）、MSI/Winget 模板与 GitHub Actions 发布流水线（含 `update.json` 签名与 Secrets） |
 | [**界面翻译指南**](./developer-guide/i18n-locales.md) | 译者 / 社区贡献者 | 内置简体中文 / English / 日本語说明与翻译规范 |
 
 仓库级规范与政策位于根目录：[CONTRIBUTING](../../CONTRIBUTING.zh-CN.md) · [SECURITY](../../SECURITY.zh-CN.md) · [CHANGELOG](../../CHANGELOG.md)。

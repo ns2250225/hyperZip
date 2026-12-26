@@ -29,9 +29,15 @@ hzip a archive.7z ./project --preset ultra -p "MyPassword" --encrypt-headers --r
 # 零临时文件流式压缩为 .tar.zst
 hzip a release.tar.zst ./src --threads 8
 
+# 大量同构小文件（JSON / 日志 / 代码 / 游戏资源）：自动采样训练 Zstd 字典并内嵌到归档
+hzip a dataset.tar.zst ./logs --zstd-dict --zstd-dict-size-kb 110
+
 # 以 Zstd 显式编码并附带归档注释（追加进已有归档需 -u/--update）
 hzip a out.zip ./src --codec zstd --level 12 --comment "build $(date)"
 hzip a out.zip ./extra -u --codec auto
+
+# 按扩展名/路径混用压缩策略：日志用 zstd ultra、图片直存、数据库用 lzma2（ZIP 中自动映射为 Zstd）
+hzip a mixed.7z ./project --rule "*.log=zstd:ultra" --rule "*.png=store" --rule "*.db=lzma2:9" --rule "**/cache/**=store"
 ```
 
 ### 常用参数说明
@@ -46,6 +52,7 @@ hzip a out.zip ./extra -u --codec auto
 | `-j` / `--threads <N>` | 指定并发工作线程数（全局参数） |
 | `--core-mode <all\|p-only\|e-only>` | CPU 调度模式（全核 / 仅性能核 / 仅能效核后台静音，全局参数） |
 | `--smart-store <true\|false>` | 是否启用 Smart Store 智能直存（默认开启） |
+| `--rule <PATTERN=SPEC>` | 混合压缩策略规则（可重复传入，后匹配优先）：`PATTERN=CODEC[:LEVEL\|:PRESET\|:dict=MiB]`，如 `--rule "*.log=zstd:ultra" --rule "*.png=store" --rule "*.db=lzma2"`。按归档内相对路径/文件名匹配（`**` 可跨目录），对 `.zip` / `.7z` 逐文件生效（`.zip` 中 LZMA2/LZMA/PPMd 映射为同档位 Zstd），显式规则优先于 Smart Store |
 | `--solid-cluster <true\|false>` | 是否按类型聚类固实排序（默认开启） |
 | `-p <PASSWORD>` | 设置归档加密密码 |
 | `--encrypt-headers` | 加密 `.7z` 文件名与目录结构 |
@@ -59,6 +66,8 @@ hzip a out.zip ./extra -u --codec auto
 | `--gitignore` | 自动加载输入目录下的 `.gitignore` 忽略规则 |
 | `--template <NAME>` | 应用保存在 `hyperzip.json` 中的压缩模板 |
 | `--no-zip-parallel` | 关闭 ZIP 大文件并行压缩：大型 Zstd 条目回退为单帧单线程写入（严格兼容第三方 ZIP+Zstd 读取器），≥ 16 MiB 的 Deflate 条目也不再使用 pigz 式多线程分块压缩（输出仍为单个标准 Deflate 流） |
+| `--zstd-dict` | 针对大量同构小文件自动采样输入并训练 Zstd 自定义字典，随 `.tar.zst` / `.zst` 归档内嵌保存（标准 skippable frame）；解压/列表/校验时自动识别，无需额外参数。训练数据不足时自动回退为普通 Zstd |
+| `--zstd-dict-size-kb <KB>` | Zstd 字典尺寸上限（16–110 KB，默认 110 KB；实际字典按样本量自适应缩小） |
 | `--json` | 输出 NDJSON 结构化进度事件，便于外部脚本或程序解析 |
 
 > `--preset` 在不同格式下的默认级别：`.gz` / `.tar.gz` 为 `3 / 6 / 9`（`fast` / `balanced` / `ultra`）；`.zst` / `.tar.zst` 为 `1 / 9 / 19`，且未显式指定 `--level`、输入大于 2 MiB 时自动开启自适应窗口（上限 128 MiB）的 Zstd 长距离匹配；`.7z` 等其余格式为 `3 / 9 / 19`。
@@ -162,7 +171,7 @@ hzip batch-convert *.rar --to tar.zst -o ./converted --encoding auto --jobs 2
 ```powershell
 # 查看、保存、删除 hyperzip.json 中共享的压缩模板
 hzip template list
-hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/
+hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/ --rule "*.log=zstd:ultra" --rule "*.png=store"
 hzip template remove release
 ```
 
@@ -251,6 +260,127 @@ hzip convert old.rar new.7z -p "RarPass" --out-password "NewPass" --split 500MB 
 | `--split` / `--recovery` | 输出分卷大小与 PAR2 冗余百分比 |
 | `--delete-source` | 转换成功后删除输入归档 |
 | `--no-vault` | 禁用输入归档的 DPAPI 密码本自动尝试 |
+
+---
+
+## 4.10 生成自解压包（`hzip sfx`）
+
+把文件/文件夹打包成单个可直接双击运行的 `.exe` 自解压包（Windows GUI stub，自动检测中文/英文/日文界面），适合收件人没有解压软件的场景。注意生成 `.exe` 可能触发 SmartScreen 或杀软拦截，优先考虑 `.zip`。
+
+```powershell
+# 生成 setup.exe：内层 7z 载荷 + 加密 + 默认释放目录 + 解压后自动打开说明
+hzip sfx setup.exe .\dist --password "S3cret!" --hint "见邮件" --extract-dir "{exe_dir}\MyApp" --run "start readme.txt"
+
+# 仅预览包内文件构成与风险提示（不生成 .exe）
+hzip sfx setup.exe .\dist --dry-run
+
+# 内层改用 .zip 载荷（兼容性最好）；嵌入自定义图标与版本信息
+hzip sfx setup.exe .\dist --payload zip --icon .\app.ico --company "Example" --product "Setup" --description "MyApp installer" --file-version 1.2.0.0
+
+# 使用 PFX 证书做 Authenticode 签名（密码建议放环境变量 HYPERZIP_SFX_SIGN_PASSWORD）
+hzip sfx setup.exe .\dist --sign-cert .\cert.pfx --timestamp-url http://timestamp.digicert.com
+```
+
+创建前（以及 `--dry-run`）会输出 `sfx-summary`，给出文件总数与类型构成（文档/图片/音视频/压缩包/可执行或脚本），包含可执行文件、脚本（`.exe`/`.ps1`/`.bat` 等）、双重扩展名或 RTLO 伪装时给出风险提示。
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `<OUTPUT>` / `<INPUTS>` | 输出 `.exe` 路径与待打包文件/文件夹 |
+| `--payload 7z\|zip` | 内层载荷格式（默认 `7z`，支持 AES-256 与头加密；`zip` 兼容性最好） |
+| `-p` / `--password` | 内层归档密码（stub 会提示收件人输入） |
+| `--encrypt-headers` | 同时加密 7z 文件名/头（仅 `--payload 7z`） |
+| `--extract-dir` | 默认释放目录，支持 `%ENV%`、`{exe_dir}`、`{exe_name}`；留空为 `<exe 目录>\<exe 文件名>` |
+| `--run` | 解压成功后运行的命令（工作目录 = 释放目录，支持 `{dir}` / `%OUTDIR%`） |
+| `--hint` | 密码提示（显示在 stub 密码框旁） |
+| `--title` | 窗口/包标题（默认输出文件名） |
+| `--lang auto\|zh\|en\|ja` | stub 界面语言（默认跟随系统 UI 语言） |
+| `--stub` | 指定 `hyperzip-sfx-stub.exe` 路径（默认在 `hzip.exe` 同目录或 `HYPERZIP_SFX_STUB` 环境变量） |
+| `--dry-run` | 只输出文件构成与风险提示，不生成 `.exe` |
+| `--preset` / `--codec` / `--level` / `--dict-mb` / `--block-mb` / `--smart-store` / `--solid-cluster` | 内层载荷压缩参数 |
+| `--privacy` / `--exclude` / `--gitignore` | 隐私模式、排除规则、`.gitignore` 过滤 |
+| `--no-zip-parallel` | 关闭内层 ZIP 载荷的大文件并行压缩（含义同 `hzip a`） |
+| `--delete-sources` | 成功生成 `.exe` 后删除源文件/文件夹 |
+| `--icon <PATH>` | 嵌入自定义 `.ico` 图标（PE `RT_ICON` / `RT_GROUP_ICON`，纯 Rust 重写 PE 资源并保留 stub 原有资源、更新 PE 校验和） |
+| `--company <TEXT>` / `--product <TEXT>` | 版本信息中的公司名称 / 产品名称 |
+| `--description <TEXT>` | 版本信息中的文件说明（同时作为签名描述） |
+| `--copyright <TEXT>` | 版本信息中的版权文本 |
+| `--file-version <N.N.N.N>` | 数值文件版本（最多四段；启用版本信息时默认 `1.0.0.0`） |
+| `--product-version <N.N.N.N>` | 数值产品版本（默认与 `--file-version` 相同） |
+| `--sign-cert <PFX>` | 使用 PFX 证书通过 `signtool.exe` 对生成的 `.exe` 做 Authenticode 签名（stub、载荷与 manifest 整体被签名覆盖） |
+| `--sign-password <PASSWORD>` | `--sign-cert` 的密码；建议改用环境变量 `HYPERZIP_SFX_SIGN_PASSWORD` |
+| `--sign-thumbprint <SHA1>` | 改用本机证书存储中的证书（按 SHA-1 指纹选择）签名 |
+| `--timestamp-url <URL>` | 配合 Authenticode 签名使用的 RFC 3161 时间戳服务器 |
+| `--signtool <PATH>` | 显式指定 `signtool.exe` 路径（默认在 `PATH` 与 Windows Kits 目录自动探测，或环境变量 `HYPERZIP_SIGNTOOL`） |
+
+生成的 `.exe` 可被 `hzip l` / `hzip t` / `hzip x` 与 HyperZip GUI 直接当作归档打开（通过尾部 manifest 精确定位载荷；即使之后追加了 Authenticode 证书表，manifest 仍可在原偏移处定位）；第三方 7z/RAR/ZIP 自解压包仍通过魔数扫描识别。stub 另支持无头模式：`setup.exe --silent [-o 目录] [-p 密码] [--no-run]`（退出码 0 成功、2 缺密码、3 解压失败、4 运行命令失败）。默认解压到同名子目录并自动继承 Mark of the Web（`:Zone.Identifier`）。
+
+---
+
+## 4.11 只读盘符挂载（`hzip mount` / `unmount` / `mounts`）
+
+需要安装 WinFsp 2.x（运行时动态加载 `winfsp-x64.dll`，未安装时会给出明确提示）。支持 `.zip` / `.7z` / `.iso` / `.vhd` / `.vhdx`。
+
+```powershell
+# 挂载为只读盘符（不指定 -d 时从 Z: 向前自动选择空闲盘符）
+hzip mount archive.zip -d X
+
+# 加密归档：-p 指定密码（默认也会尝试 DPAPI 密码本，--no-vault 可禁用）
+hzip mount secret.7z -p "MyPassword" --label "Backup"
+
+# 查看当前全部挂载记录
+hzip mounts
+
+# 在当前终端按 Enter 或 Ctrl+C 卸载；也可以在另一个终端用盘符或 stop-event 卸载
+hzip unmount X
+hzip unmount X:
+hzip unmount <stop-event>
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `<ARCHIVE>` | 要挂载的归档或磁盘镜像（`.zip` / `.7z` / `.iso` / `.vhd` / `.vhdx`） |
+| `-d` / `--drive <LETTER>` | 指定盘符（如 `X`）；省略时从 `Z:` 向前扫描第一个空闲盘符 |
+| `--label <TEXT>` | 资源管理器中显示的卷标 |
+| `-p` / `--password <PASSWORD>` | 加密归档密码（默认同时尝试 DPAPI 密码本） |
+| `--no-vault` | 禁用 DPAPI 密码本自动尝试 |
+| `--encoding <auto\|...>` | 源文件名编码转码（默认 `auto`） |
+
+- **只读与性能**：驱动器以只读方式挂载。未压缩（Stored）ZIP 条目、UDF 文件、VHD/VHDX 原始区间与空文件按字节区间零拷贝直读；压缩或加密条目首次读取时解压一次并进入有界内存缓存（上限 256 MiB）。
+- **挂载注册表**：跨进程记录保存在 `%LOCALAPPDATA%\HyperZip\mounts` 下的 JSON 文件（盘符、归档、stop-event、标签、PID），`hzip mounts`、`hzip unmount` 与 GUI 挂载对话框共享这份记录。
+- **卸载方式**：前台 `hzip mount` 在终端按 Enter 或 Ctrl+C 卸载；另一终端执行 `hzip unmount <X|X:|stop-event>`；GUI 挂载对话框可列出并卸载单个或全部挂载，并清理进程已退出留下的过期记录。
+- **JSON 事件**：`--json mount` 输出 `{"event":"mounted","drive":"X:","archive":"...","label":"...","readonly":true,"stop_event":"..."}`；`--json unmount` 输出 `{"event":"unmount","target":"...","ok":true}`；`--json mounts` 输出挂载记录数组。
+
+---
+
+## 4.12 生成签名更新清单（`hzip update-manifest`）
+
+发布流水线辅助命令：为自动更新生成并签名 `update.json`。清单文件包含 `payload`（原文）与 `signature`（对 payload 原始字节的 Ed25519 与/或 SM2 签名），客户端使用编译期内置公钥（`HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`）或配置项（`update_ed25519_pubkey` / `update_sm2_pubkey`）校验，若无法通过任何受信任密钥验证则拒绝更新。
+
+```powershell
+# 用 Ed25519 私钥（或环境变量 HYPERZIP_UPDATE_ED25519_SK）为便携包生成 dist\update.json
+hzip update-manifest --version 2.1.0 --notes "Release notes" --channel stable `
+  --base-url https://github.com/ns2250225/hyperZip/releases/download/v2.1.0 `
+  --asset dist/HyperZip-win-x64.zip --asset-kind portable-zip `
+  --output dist\update.json
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--version <VER>` | 版本号（如 `1.2.3` 或 `v1.2.3`） |
+| `--notes <TEXT>` / `--notes-file <PATH>` | 更新说明文本或文件（`--notes-file` 优先） |
+| `--channel <stable\|beta>` | 发布通道（默认 `stable`） |
+| `--published-at <ISO-8601>` | 发布时间（默认当前 UTC 时间） |
+| `--base-url <URL>` | 资源下载基地址，与资产文件名拼接为完整下载 URL |
+| `--asset <PATH>` | 要纳入清单的资产文件（可重复，至少一个） |
+| `--asset-kind <portable-zip\|exe\|zip\|msi>` | 资产类型（可重复，按顺序对应 `--asset`；省略时按扩展名推断：`.msi`→`msi`、`.exe`→`exe`、`.zip`→`portable-zip`、其他→`zip`） |
+| `--ed25519-sk <HEX>` | Ed25519 私钥（64 位十六进制），默认读取环境变量 `HYPERZIP_UPDATE_ED25519_SK` |
+| `--sm2-sk <HEX>` | SM2 私钥（64 位十六进制），默认读取环境变量 `HYPERZIP_UPDATE_SM2_SK` |
+| `--sm2-dist-id <ID>` | SM2 dist_id（默认 `1234567812345678`） |
+| `-o` / `--output <PATH>` | 输出清单路径（默认 `update.json`） |
+
+- 至少需要提供一个签名私钥与一个资产；每个资产会计算大小与 SHA-256，并附带对应私钥的 Ed25519 / SM2 分离签名。
+- payload 结构：`version`、`channel`、`notes`、`published_at`、`assets[]`（`name`、`kind`、`url`、`size`、`sha256`、`ed25519`、`sm2`）。
+- 命令完成后打印 JSON 摘要：`{"output":"...","version":"...","assets":N,"signed_ed25519":true,"signed_sm2":false}`。
 
 ---
 
@@ -412,6 +542,27 @@ hzip shell register --associate
 hzip shell unregister
 ```
 
+内置 **12 个** 右键菜单动词（均调用 GUI 的启动参数实现，无需命令行窗口闪烁）：
+
+| 内置动词 ID | GUI 启动参数 | 菜单行为 |
+| :--- | :--- | :--- |
+| `01_smart_extract` | `--smart-extract` | 智能解压到此处 |
+| `02_extract_each` | `--extract-each` | 分别解压到同名文件夹 |
+| `02b_extract_and_delete` | `--extract-and-delete` | 解压并删除原包（含全部分卷） |
+| `03_extract_to` | `--extract-to` | 解压到指定文件夹… |
+| `04_add_zip` | `--add-zip` | 快速压缩为 `.zip` |
+| `04b_add_each_zip` | `--add-each-zip` | 分别压缩为独立 `.zip` |
+| `04c_convert_7z` | `--convert-to-7z` | 批量转换为 `.7z` |
+| `04d_convert_tar_zst` | `--convert-to-tar-zst` | 批量转换为 `.tar.zst` |
+| `05_add_7z` | `--add-7z` | 极限压缩为 `.7z` |
+| `06_add_custom` | `--add-dialog` | 添加到压缩包… |
+| `07_hash` | `--hash` | 校验哈希 |
+| `08_open_gui` | （无） | 用 HyperZip 打开 |
+
+- 菜单项可通过配置 `shell_builtin_overrides` 隐藏/调整，或用 `shell_custom_items` 追加自定义菜单项。
+- 同时注册 `HyperZip.Archive` 的 `shellex\DropHandler`：把文件拖到压缩包上会用 `HyperZip.exe --append-to <归档> <文件...>` 追加进归档。
+- 除表格中的参数外，GUI 还接受 `--new-window`（强制新窗口）、`--append-to <ARCHIVE> <FILES...>`、`--add-each-7z` 等启动参数；常规情况下重复启动会把文件作为新标签转发给已运行窗口（单实例命名管道）。
+
 ---
 
 ## 11. JSON / NDJSON 输出（`--json`）
@@ -434,5 +585,8 @@ hzip shell unregister
 | `info` | 本机诊断信息 + 全部格式能力 JSON |
 | `bench` | 引擎基线指标 + `comparison` 格式/级别对比矩阵 + `reports` 已导出报告路径 |
 | `vault list` / `pw gen` | 标签列表 / `{"password":"...","strength":{...}}`（`pw gen` 会输出明文密码） |
+| `sfx` | 先输出 `{"event":"sfx-summary",...}`（文件构成与风险提示）；正式生成后输出 `{"event":"complete","result":{...}}` 报告；`--dry-run` 只输出 `sfx-summary` |
+| `mount` / `unmount` / `mounts` | `{"event":"mounted",...}` / `{"event":"unmount","target":"...","ok":true}` / 挂载记录数组 |
+| `update-manifest` | JSON 摘要 `{"output":"...","version":"...","assets":N,"signed_ed25519":...,"signed_sm2":...}` |
 
 > 未启用 `--json` 时，进度行写入 stderr，人类可读结果写入 stdout。

@@ -29,9 +29,15 @@ hzip a archive.7z ./project --preset ultra -p "MyPassword" --encrypt-headers --r
 # Zero-temp-file streaming .tar.zst
 hzip a release.tar.zst ./src --threads 8
 
+# Many similar small files (JSON / logs / code / game assets): train and embed a Zstd dictionary
+hzip a dataset.tar.zst ./logs --zstd-dict --zstd-dict-size-kb 110
+
 # Explicit Zstd codec with comment; update existing archive with -u
 hzip a out.zip ./src --codec zstd --level 12 --comment "build $(date)"
 hzip a out.zip ./extra -u --codec auto
+
+# Mixed per-extension/path strategies: logs as zstd ultra, images stored, databases as lzma2 (ZIP maps it to Zstd)
+hzip a mixed.7z ./project --rule "*.log=zstd:ultra" --rule "*.png=store" --rule "*.db=lzma2:9" --rule "**/cache/**=store"
 
 # Exclude build artifacts and VCS folders
 hzip a source.zip ./repo -x target/,node_modules/,.git/,*.tmp
@@ -47,6 +53,7 @@ hzip a source.zip ./repo -x target/,node_modules/,.git/,*.tmp
 | `-j` / `--threads <N>` | Worker thread count (global) |
 | `--core-mode <all\|p-only\|e-only>` | CPU core scheduling mode (global) |
 | `--smart-store <true\|false>` | Skip already-compressed files (default `true`) |
+| `--rule <PATTERN=SPEC>` | Mixed compression strategy rule (repeatable, last match wins): `PATTERN=CODEC[:LEVEL\|:PRESET\|:dict=MiB]`, e.g. `--rule "*.log=zstd:ultra" --rule "*.png=store" --rule "*.db=lzma2"`. Matches the archive-relative path or file name (`**` spans directories) and applies per file in `.zip` / `.7z` (in `.zip`, LZMA2/LZMA/PPMd map to Zstd at the same tier); explicit rules override Smart Store |
 | `--solid-cluster <true\|false>` | Sort by file type for solid streams (default `true`) |
 | `-p <PASSWORD>` | Archive password |
 | `--encrypt-headers` | Encrypt `.7z` filenames/headers |
@@ -60,6 +67,8 @@ hzip a source.zip ./repo -x target/,node_modules/,.git/,*.tmp
 | `--gitignore` | Automatically load `.gitignore` rules from input directories |
 | `--template <NAME>` | Apply a saved compression template from `hyperzip.json` |
 | `--no-zip-parallel` | Disable large-file ZIP parallel compression: large Zstd entries fall back to single-frame single-threaded output (strict compatibility with third-party ZIP+Zstd readers), and Deflate entries ≥ 16 MiB also skip pigz-style multithreaded chunking (which otherwise emits a single standard Deflate stream) |
+| `--zstd-dict` | Automatically sample the input and train a Zstd custom dictionary for many similar small files; embedded in `.tar.zst` / `.zst` archives (standard skippable frame) and recognized automatically on extract/list/verify with no extra flags. Falls back to plain Zstd when training data is insufficient |
+| `--zstd-dict-size-kb <KB>` | Zstd dictionary size cap (16–110 KB, default 110 KB; the actual dictionary shrinks with sample size) |
 | `--json` | Emit NDJSON progress events |
 
 > Default levels per `--preset`: `.gz` / `.tar.gz` use `3 / 6 / 9` (`fast` / `balanced` / `ultra`); `.zst` / `.tar.zst` use `1 / 9 / 19` and enable adaptive-window Zstd long-distance matching (up to 128 MiB) when no `--level` is given and input exceeds 2 MiB; `.7z` and other formats use `3 / 9 / 19`.
@@ -155,7 +164,7 @@ hzip batch-convert *.rar --to tar.zst -o ./converted --encoding auto --jobs 2
 ```powershell
 # List, save, or remove shared compression templates stored in hyperzip.json
 hzip template list
-hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/
+hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/ --rule "*.log=zstd:ultra" --rule "*.png=store"
 hzip template remove release
 ```
 
@@ -244,6 +253,127 @@ hzip convert old.rar new.7z -p "RarPass" --out-password "NewPass" --split 500MB 
 | `--split` / `--recovery` | Output volume size and PAR2 redundancy percentage |
 | `--delete-source` | Delete the input archive after a successful conversion |
 | `--no-vault` | Disable automatic DPAPI vault attempts for the input archive |
+
+---
+
+## 4.10 Self-Extracting Packages (`hzip sfx`)
+
+Packs files/folders into a single double-clickable `.exe` self-extracting package with a minimal Windows GUI stub (auto-detects Chinese / English / Japanese UI), for recipients without extraction software. Creating an `.exe` may trigger SmartScreen or antivirus blocks — prefer `.zip` when possible.
+
+```powershell
+# Build setup.exe: inner 7z payload + encryption + default extraction folder + run a readme afterwards
+hzip sfx setup.exe .\dist --password "S3cret!" --hint "See email" --extract-dir "{exe_dir}\MyApp" --run "start readme.txt"
+
+# Preview the package composition and warnings only (creates nothing)
+hzip sfx setup.exe .\dist --dry-run
+
+# Use a .zip inner payload instead (widest compatibility); embed a custom icon and version info
+hzip sfx setup.exe .\dist --payload zip --icon .\app.ico --company "Example" --product "Setup" --description "MyApp installer" --file-version 1.2.0.0
+
+# Authenticode-sign with a PFX certificate (prefer the HYPERZIP_SFX_SIGN_PASSWORD environment variable)
+hzip sfx setup.exe .\dist --sign-cert .\cert.pfx --timestamp-url http://timestamp.digicert.com
+```
+
+Before creation (and with `--dry-run`) an `sfx-summary` is emitted with the total file count and type composition (documents / images / media / archives / executables-scripts), plus warnings when the package contains executables or scripts (`.exe` / `.ps1` / `.bat` ...), double extensions or RTLO spoofing.
+
+| Flag | Description |
+| :--- | :--- |
+| `<OUTPUT>` / `<INPUTS>` | Output `.exe` path and files/folders to pack |
+| `--payload 7z\|zip` | Inner payload format (default `7z`, supports AES-256 and header encryption; `zip` is the most compatible) |
+| `-p` / `--password` | Password for the inner archive (the stub prompts the recipient) |
+| `--encrypt-headers` | Also encrypt 7z file names/headers (`--payload 7z` only) |
+| `--extract-dir` | Default extraction folder template (`%ENV%`, `{exe_dir}`, `{exe_name}`); empty = `<exe dir>\<exe stem>` |
+| `--run` | Command to run after successful extraction (working directory = extraction folder; supports `{dir}` / `%OUTDIR%`) |
+| `--hint` | Password hint shown beside the stub's password box |
+| `--title` | Window/package title (default: output file stem) |
+| `--lang auto\|zh\|en\|ja` | Stub UI language (default: follow the system UI language) |
+| `--stub` | Explicit `hyperzip-sfx-stub.exe` path (default: beside `hzip.exe` or via `HYPERZIP_SFX_STUB`) |
+| `--dry-run` | Print composition and risk warnings without creating the `.exe` |
+| `--preset` / `--codec` / `--level` / `--dict-mb` / `--block-mb` / `--smart-store` / `--solid-cluster` | Compression options for the inner payload |
+| `--privacy` / `--exclude` / `--gitignore` | Privacy mode, exclude patterns, `.gitignore` filtering |
+| `--no-zip-parallel` | Disable large-file parallel compression for the inner ZIP payload (same meaning as in `hzip a`) |
+| `--delete-sources` | Delete source files/folders after the `.exe` is built |
+| `--icon <PATH>` | Embed a custom `.ico` icon (PE `RT_ICON` / `RT_GROUP_ICON`; pure-Rust PE resource rewriting keeps the stub's existing resources and updates the PE checksum) |
+| `--company <TEXT>` / `--product <TEXT>` | Company name / product name in the version information |
+| `--description <TEXT>` | File description in the version information (also used as the signature description) |
+| `--copyright <TEXT>` | Legal copyright text in the version information |
+| `--file-version <N.N.N.N>` | Numeric file version, up to four parts (defaults to `1.0.0.0` when version info is used) |
+| `--product-version <N.N.N.N>` | Numeric product version (defaults to `--file-version`) |
+| `--sign-cert <PFX>` | Authenticode-sign the finished `.exe` with a PFX certificate via `signtool.exe` (the signature covers the stub, payload, and manifest together) |
+| `--sign-password <PASSWORD>` | Password for `--sign-cert`; prefer the `HYPERZIP_SFX_SIGN_PASSWORD` environment variable |
+| `--sign-thumbprint <SHA1>` | Sign with a certificate from the local store, selected by SHA-1 thumbprint |
+| `--timestamp-url <URL>` | RFC 3161 timestamp server URL used with Authenticode signing |
+| `--signtool <PATH>` | Explicit `signtool.exe` path (auto-detected in `PATH` and Windows Kits by default, or via `HYPERZIP_SIGNTOOL`) |
+
+Generated `.exe` files open directly as archives in `hzip l` / `hzip t` / `hzip x` and the HyperZip GUI (the trailing manifest locates the exact payload slice, and remains locatable at the same offset even after an Authenticode certificate table is appended); third-party 7z/RAR/ZIP SFX packages still fall back to magic scanning. The stub also supports a headless mode: `setup.exe --silent [-o DIR] [-p PASSWORD] [--no-run]` (exit codes: 0 ok, 2 password missing, 3 extraction failed, 4 run command failed). Extraction defaults to a same-named subfolder and inherits Mark of the Web (`:Zone.Identifier`).
+
+---
+
+## 4.11 Read-Only Drive Mount (`hzip mount` / `unmount` / `mounts`)
+
+Requires WinFsp 2.x (`winfsp-x64.dll` is loaded dynamically at runtime; a clear message is shown if it is missing). Supports `.zip` / `.7z` / `.iso` / `.vhd` / `.vhdx`.
+
+```powershell
+# Mount as a read-only drive (without -d, picks the next free drive from Z: downwards)
+hzip mount archive.zip -d X
+
+# Encrypted archive: -p for the password (the DPAPI vault is also tried; --no-vault disables it)
+hzip mount secret.7z -p "MyPassword" --label "Backup"
+
+# List all registered mounts
+hzip mounts
+
+# Press Enter or Ctrl+C in the foreground terminal to unmount; or unmount from another shell by drive or stop-event
+hzip unmount X
+hzip unmount X:
+hzip unmount <stop-event>
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `<ARCHIVE>` | Archive or disk image to mount (`.zip` / `.7z` / `.iso` / `.vhd` / `.vhdx`) |
+| `-d` / `--drive <LETTER>` | Drive letter to use (e.g. `X`); when omitted, scans from `Z:` downwards for the first free letter |
+| `--label <TEXT>` | Volume label shown in Explorer |
+| `-p` / `--password <PASSWORD>` | Archive password (the DPAPI vault is also tried by default) |
+| `--no-vault` | Disable automatic DPAPI vault attempts |
+| `--encoding <auto\|...>` | Source filename encoding transcoding (default `auto`) |
+
+- **Read-only & performance**: the drive is mounted read-only. Stored ZIP entries, UDF files, raw VHD/VHDX ranges, and empty files are served zero-copy via byte-range reads; compressed or encrypted entries are decompressed once on first read into a bounded memory cache (256 MiB cap).
+- **Mount registry**: cross-process records live as JSON files under `%LOCALAPPDATA%\HyperZip\mounts` (drive, archive, stop-event, label, PID) and are shared by `hzip mounts`, `hzip unmount`, and the GUI mount dialog.
+- **Unmounting**: press Enter or Ctrl+C in the foreground `hzip mount` terminal; run `hzip unmount <X|X:|stop-event>` from another shell; or use the GUI mount dialog to list and unmount one or all mounts and prune stale records left by exited processes.
+- **JSON events**: `--json mount` emits `{"event":"mounted","drive":"X:","archive":"...","label":"...","readonly":true,"stop_event":"..."}`; `--json unmount` emits `{"event":"unmount","target":"...","ok":true}`; `--json mounts` prints the mount-record array.
+
+---
+
+## 4.12 Signed Update Manifest (`hzip update-manifest`)
+
+Release-pipeline helper that builds and signs `update.json` for auto-updates. The file contains `payload` (the exact document) and `signature` (Ed25519 and/or SM2 signatures over the exact payload bytes); clients verify against compile-time pinned keys (`HYPERZIP_UPDATE_ED25519_PUBKEY` / `HYPERZIP_UPDATE_SM2_PUBKEY`) or config keys (`update_ed25519_pubkey` / `update_sm2_pubkey`) and reject updates that no trusted key verifies.
+
+```powershell
+# Generate dist\update.json for the portable zip using an Ed25519 secret key (or HYPERZIP_UPDATE_ED25519_SK)
+hzip update-manifest --version 2.1.0 --notes "Release notes" --channel stable `
+  --base-url https://github.com/ns2250225/hyperZip/releases/download/v2.1.0 `
+  --asset dist/HyperZip-win-x64.zip --asset-kind portable-zip `
+  --output dist\update.json
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--version <VER>` | Version string (e.g. `1.2.3` or `v1.2.3`) |
+| `--notes <TEXT>` / `--notes-file <PATH>` | Release notes text or file (`--notes-file` wins) |
+| `--channel <stable\|beta>` | Release channel (default `stable`) |
+| `--published-at <ISO-8601>` | Published-at timestamp (default: now, UTC) |
+| `--base-url <URL>` | Base download URL prepended to each asset file name |
+| `--asset <PATH>` | Asset file to include (repeatable, at least one) |
+| `--asset-kind <portable-zip\|exe\|zip\|msi>` | Asset kind (repeatable, positional to `--asset`; inferred from extension when omitted: `.msi` → `msi`, `.exe` → `exe`, `.zip` → `portable-zip`, otherwise `zip`) |
+| `--ed25519-sk <HEX>` | Ed25519 secret key (64 hex chars), defaults to the `HYPERZIP_UPDATE_ED25519_SK` environment variable |
+| `--sm2-sk <HEX>` | SM2 secret key (64 hex chars), defaults to the `HYPERZIP_UPDATE_SM2_SK` environment variable |
+| `--sm2-dist-id <ID>` | SM2 dist_id (default `1234567812345678`) |
+| `-o` / `--output <PATH>` | Output manifest path (default `update.json`) |
+
+- At least one signing key and one asset are required; each asset records its size and SHA-256 plus detached Ed25519 / SM2 signatures for the supplied keys.
+- Payload shape: `version`, `channel`, `notes`, `published_at`, `assets[]` (`name`, `kind`, `url`, `size`, `sha256`, `ed25519`, `sm2`).
+- On success the command prints a JSON summary: `{"output":"...","version":"...","assets":N,"signed_ed25519":true,"signed_sm2":false}`.
 
 ---
 
@@ -407,6 +537,27 @@ hzip shell register --associate
 hzip shell unregister
 ```
 
+**12 built-in** context menu verbs (all delegate to GUI launch flags, so no console window flashes):
+
+| Built-in verb ID | GUI launch flag | Menu action |
+| :--- | :--- | :--- |
+| `01_smart_extract` | `--smart-extract` | Smart extract here |
+| `02_extract_each` | `--extract-each` | Extract each to a same-named folder |
+| `02b_extract_and_delete` | `--extract-and-delete` | Extract and delete the archive (including all volumes) |
+| `03_extract_to` | `--extract-to` | Extract to folder… |
+| `04_add_zip` | `--add-zip` | Quick compress to `.zip` |
+| `04b_add_each_zip` | `--add-each-zip` | Compress each to its own `.zip` |
+| `04c_convert_7z` | `--convert-to-7z` | Batch convert to `.7z` |
+| `04d_convert_tar_zst` | `--convert-to-tar-zst` | Batch convert to `.tar.zst` |
+| `05_add_7z` | `--add-7z` | Ultra compress to `.7z` |
+| `06_add_custom` | `--add-dialog` | Add to archive… |
+| `07_hash` | `--hash` | Verify hash |
+| `08_open_gui` | (none) | Open with HyperZip |
+
+- Menu items can be hidden/adjusted via `shell_builtin_overrides`, or extended with custom entries via `shell_custom_items`.
+- The `HyperZip.Archive` ProgID's `shellex\DropHandler` is registered as well: dropping files onto an archive runs `HyperZip.exe --append-to <archive> <files...>` to append them.
+- Beyond the flags above, the GUI also accepts `--new-window` (force a new window), `--append-to <ARCHIVE> <FILES...>`, `--add-each-7z`, and more; normally repeat launches forward files as new tabs to the running window over a single-instance named pipe.
+
 ---
 
 ## 11. JSON / NDJSON Output (`--json`)
@@ -429,5 +580,8 @@ Completion and query output:
 | `info` | Diagnostics plus format-capability JSON |
 | `bench` | Engine baseline metrics + `comparison` format/level matrix + `reports` exported paths |
 | `vault list` / `pw gen` | Label list / `{"password":"...","strength":{...}}` (plaintext password is emitted) |
+| `sfx` | Emits `{"event":"sfx-summary",...}` (composition and risk warnings) first, then `{"event":"complete","result":{...}}` after generation; `--dry-run` emits only `sfx-summary` |
+| `mount` / `unmount` / `mounts` | `{"event":"mounted",...}` / `{"event":"unmount","target":"...","ok":true}` / mount-record array |
+| `update-manifest` | JSON summary `{"output":"...","version":"...","assets":N,"signed_ed25519":...,"signed_sm2":...}` |
 
 > Without `--json`, progress lines go to stderr and human-readable results go to stdout.
